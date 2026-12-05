@@ -3,7 +3,13 @@ One function per pipeline stage. The CLI (cli/mv4d.py) calls these; you can
 also call them from a notebook. Each stage reads and writes the capture folder,
 writes a report.json, and can be re-run on its own.
 
-    sync -> calib -> masks -> measure -> template -> tracks2d -> track -> appearance -> export -> eval
+    sync -> calib -> area -> masks -> measure -> static -> template -> tracks2d -> track
+         -> appearance -> export -> eval
+
+Only the capture area is rebuilt: the square between the 4 cameras (area.json,
+made from the cameras at calibration; the `area` stage changes its size).
+Inside it: the moving objects (named with prompts, tracked with templates) and
+the still part (floor and objects that never move, found from depth, no names).
 
 From the masks stage on, the scene may contain several objects. objects.json (at
 the capture root, written by the masks stage) lists them; every later stage runs
@@ -47,7 +53,17 @@ def stage_calib(cap: Capture, board: str = "a4") -> dict:
     from .calib.extrinsics import calibrate_capture
     rep = calibrate_capture(cap, board)
     export_all(cap.cameras(), cap.calib_dir / "export")
+    rep["area"] = stage_area(cap)                 # default capture area, check the previews
     return rep
+
+
+def stage_area(cap: Capture, margin: float = 0.4, height: float = 2.0, frame: int = 0) -> dict:
+    """(Re)make area.json from the cameras and draw it on every camera (area/preview_cam_XX.jpg)."""
+    from .area import CaptureArea, write_previews
+    a = CaptureArea.from_cameras(cap.cameras(), margin, height)
+    a.save(cap.root / "area.json")
+    write_previews(cap, a, frame)
+    return dict(polygon=a.polygon.round(3).tolist(), height=a.height, previews=str(cap.path("area")))
 
 
 def stage_masks(cap: Capture, prompts: list[str], rest_frame: int = 0, instance_fn=None) -> dict:
@@ -58,6 +74,12 @@ def stage_masks(cap: Capture, prompts: list[str], rest_frame: int = 0, instance_
 def stage_measure(cap: Capture, resolution: int = 128, depth_fn=None) -> dict:
     from .measure.stage import run_measure
     return run_measure(cap, resolution, depth_fn=depth_fn)
+
+
+def stage_static(cap: Capture, n_frames: int = 8, voxel: float = 0.02, depth_fn=None) -> dict:
+    """Floor and still objects of the capture area (depth carving, no names)."""
+    from .static.stage import run_static
+    return run_static(cap, n_frames, voxel, depth_fn=depth_fn)
 
 
 def _objects(cap: Capture, only: list[int] | None = None) -> list[dict]:
@@ -164,7 +186,10 @@ def stage_export(cap: Capture, smooth: int = 5, fps: float | None = None) -> dic
                                  mean_shift_mm=float(1000 * np.linalg.norm(sm - verts, axis=-1).mean()))
     if not objects:
         raise FileNotFoundError("no tracked objects in track/: run the track stage first")
-    glb = write_scene_glb(out / "animation.glb", objects, fps)
+    from .static.stage import load_static
+    still = load_static(cap)                      # floor + still objects (static stage), if run
+    rep["still"] = [o["name"] for o in still]
+    glb = write_scene_glb(out / "animation.glb", objects + still, fps)
     cams = cap.cameras()
     rest = int(json.loads(cap.objects_path.read_text()).get("rest_frame", 0))
     photos = [cap.read_frame(c.name, rest) for c in cams]

@@ -5,9 +5,11 @@ MultiView4D command line: one sub-command per pipeline stage.
     python -m cli.mv4d sync       --capture captures/take01
     python -m cli.mv4d board      --paper a4 --out board_a4.pdf
     python -m cli.mv4d calib      --capture captures/take01 --board a4
+    python -m cli.mv4d area       --capture captures/take01 --margin 0.4 --height 2.0   (optional: resize it)
     python -m cli.mv4d masks      --capture captures/take01 --prompts person ball
         -> edit captures/take01/objects.json: template of each object (person | ai | rigid)
     python -m cli.mv4d measure    --capture captures/take01
+    python -m cli.mv4d static     --capture captures/take01            (floor + still objects)
     python -m cli.mv4d template   --capture captures/take01
     python -m cli.mv4d tracks2d   --capture captures/take01
     python -m cli.mv4d track      --capture captures/take01
@@ -15,6 +17,8 @@ MultiView4D command line: one sub-command per pipeline stage.
     python -m cli.mv4d export     --capture captures/take01
     python -m cli.mv4d eval       --capture captures/take01 [--loo]
     python -m cli.mv4d all        --capture captures/take01            (measure -> eval, objects.json ready)
+
+Only the capture area is rebuilt: the square between the cameras (see area/preview_cam_XX.jpg).
 
 Per-object stages take --objects 1 3 to run only some objects.
 Run from the repository root, on a machine with an NVIDIA GPU.
@@ -65,6 +69,12 @@ def main(argv=None):
     s.add_argument("--capture", required=True)
     s.add_argument("--board", default="a4", help="a4 | a3 | synthetic")
 
+    s = sub.add_parser("area", help="the square between the cameras that is rebuilt (area.json + previews)")
+    s.add_argument("--capture", required=True)
+    s.add_argument("--margin", type=float, default=0.4, help="metres between the cameras and the area")
+    s.add_argument("--height", type=float, default=2.0, help="height of the area (m)")
+    s.add_argument("--frame", type=int, default=0, help="frame the previews are drawn on")
+
     s = sub.add_parser("masks", help="SAM 3.1 instance masks, objects matched across cameras")
     s.add_argument("--capture", required=True)
     s.add_argument("--prompts", nargs="+", required=True, help='text prompts, e.g. person ball "red box"')
@@ -73,6 +83,11 @@ def main(argv=None):
     s = sub.add_parser("measure", help="occlusion-aware visual hulls + Depth Anything 3 points, per object")
     s.add_argument("--capture", required=True)
     s.add_argument("--resolution", type=int, default=128)
+
+    s = sub.add_parser("static", help="floor and still objects of the area (depth carving, no prompts)")
+    s.add_argument("--capture", required=True)
+    s.add_argument("--frames", type=int, default=8, help="frames used, spread over the take")
+    s.add_argument("--voxel", type=float, default=0.02, help="voxel size (m)")
 
     s = sub.add_parser("template", help="one template per object (type from objects.json)")
     per_object(s)
@@ -99,7 +114,7 @@ def main(argv=None):
     s.add_argument("--capture", required=True)
     s.add_argument("--loo", action="store_true", help="leave-one-camera-out (slow: tracks 4 more times)")
 
-    s = sub.add_parser("all", help="measure -> template -> tracks2d -> track -> appearance -> export -> eval")
+    s = sub.add_parser("all", help="measure -> static -> template -> tracks2d -> track -> appearance -> export -> eval")
     s.add_argument("--capture", required=True)
 
     a = ap.parse_args(argv)
@@ -116,6 +131,10 @@ def main(argv=None):
         _print(P.stage_sync(cap, a.fps, a.skip, a.duration, a.width))
     elif a.cmd == "calib":
         _print(P.stage_calib(cap, a.board))
+    elif a.cmd == "area":
+        _print(P.stage_area(cap, a.margin, a.height, a.frame))
+    elif a.cmd == "static":
+        _print(P.stage_static(cap, a.frames, a.voxel))
     elif a.cmd == "masks":
         _print(P.stage_masks(cap, a.prompts, a.rest_frame))
         print(f"now check the contact sheets in masks/ and set each object's template in {cap.objects_path}")
@@ -140,6 +159,7 @@ def main(argv=None):
         if not cap.objects_path.exists():
             raise SystemExit("run the masks stage first, then set each object's template in objects.json")
         P.stage_measure(cap)
+        P.stage_static(cap)
         P.stage_template(cap)
         P.stage_tracks2d(cap)
         P.stage_track(cap)

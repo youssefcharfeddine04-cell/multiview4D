@@ -37,12 +37,26 @@ def fake_sam(capture: Capture, seed: int = 0):
     return instance_fn
 
 
+def gt_static(capture: Capture) -> list[dict]:
+    """Still things of the scene (multi scene): name, inside_area, verts (V, 3), faces."""
+    p = capture.path("gt", "static.json")
+    if not p.exists():
+        return []
+    out = []
+    for d in json.loads(p.read_text()):
+        g = capture.path("gt", "static", d["name"])
+        out.append(dict(d, verts=np.load(g / "verts.npy"), faces=np.load(g / "faces.npy")))
+    return out
+
+
 def fake_depth(capture: Capture):
     """Like Depth Anything 3: one depth map per camera for a frame. Exact depth of all
-    true objects, then scaled and shifted per camera (as an unaligned network output)."""
+    true objects and still things, then scaled and shifted per camera (as an unaligned
+    network output)."""
     objs = gt_objects(capture)
     meshes = [(np.load(capture.path("gt", f"obj_{o['id']:02d}", "verts.npy")),
                np.load(capture.path("gt", f"obj_{o['id']:02d}", "faces.npy"))) for o in objs]
+    meshes += [(np.repeat(st["verts"][None], capture.num_frames(), 0), st["faces"]) for st in gt_static(capture)]
 
     def depth_fn(images, cams, frame):
         out = []
@@ -89,10 +103,12 @@ def fake_tracker(capture: Capture, obj_gt: int, template_verts_rest: np.ndarray)
         T = len(frames)
         tracks = np.zeros((T, len(queries), 2), np.float32)
         vis = np.zeros((T, len(queries)), bool)
+        still = gt_static(capture)
         for t in range(T):
-            V = np.concatenate([meshes[o["id"]][0][t] for o in objs])
-            starts = np.cumsum([0] + [len(meshes[o["id"]][0][t]) for o in objs])
-            F = np.concatenate([meshes[o["id"]][1] + starts[i] for i, o in enumerate(objs)])
+            parts = [(meshes[o["id"]][0][t], meshes[o["id"]][1]) for o in objs] + [(x["verts"], x["faces"]) for x in still]
+            V = np.concatenate([p[0] for p in parts])
+            starts = np.cumsum([0] + [len(p[0]) for p in parts])
+            F = np.concatenate([p[1] + starts[i] for i, p in enumerate(parts)])
             dz = _ras(c, V, F).depth
             uv, zz = c.project(GV[t][j])
             tracks[t] = uv

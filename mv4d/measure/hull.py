@@ -166,11 +166,11 @@ def object_hulls(cams: list[Camera], labels: list[np.ndarray], obj_ids: list[int
     return out
 
 
-def auto_box(cams: list[Camera], masks: list[np.ndarray], search_radius: float = 1.2,
-             search_height: float = 2.2, coarse_voxel: float = 0.03, margin: float = 0.05):
-    """Find the object's bounding box with a coarse carve around the board centre."""
-    lo = np.array([-search_radius, 0.0, -search_radius])
-    hi = np.array([search_radius, search_height, search_radius])
+def auto_box(cams: list[Camera], masks: list[np.ndarray], search=None, coarse_voxel: float = 0.03,
+             margin: float = 0.05):
+    """Find the objects' bounding box with a coarse carve inside `search` (lo, hi): the
+    capture area's box (default: 1.2 m around the board centre, 2.2 m high)."""
+    lo, hi = search if search is not None else (np.array([-1.2, 0.0, -1.2]), np.array([1.2, 2.2, 1.2]))
     g = carve(cams, masks, lo, hi, coarse_voxel, tolerance=0)
     if not g.occ.any():
         raise RuntimeError("visual hull is empty: check masks and calibration")
@@ -178,7 +178,7 @@ def auto_box(cams: list[Camera], masks: list[np.ndarray], search_radius: float =
     blo = g.origin + idx.min(0) * g.voxel - margin
     bhi = g.origin + idx.max(0) * g.voxel + margin
     blo[1] = max(blo[1], -0.02)
-    return blo, bhi
+    return np.maximum(blo, lo - margin), np.minimum(bhi, hi + margin)
 
 
 def visual_hull(cams: list[Camera], masks: list[np.ndarray], resolution: int = 128,

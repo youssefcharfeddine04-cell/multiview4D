@@ -6,7 +6,7 @@ This file is the implementation plan for Claude Code. Read it fully before writi
 
 ---
 
-## Update: several objects, main pipeline only
+## Update: several objects, capture area, main pipeline only
 
 The code now follows only the main (GPU) pipeline and handles several objects
 that may hide each other. The CPU alternatives were removed (empty-scene masks,
@@ -28,6 +28,13 @@ sync, floor-only lens calibration, `learning/`). Changes:
   per-object metrics matched to the ground truth; Route A per object.
 * **Tests**: a two-object synthetic scene with occlusions (`synth --scene multi`);
   GPU models replaced by ground-truth stand-ins in `tests/fakes.py`.
+
+* **Capture area** (`mv4d/area.py`): only the square between the cameras is
+  rebuilt (box on the floor, camera positions moved inwards by a margin, up to a
+  height). Object matching, hulls and depth alignment work inside it.
+* **Still part (M5c, `mv4d/static/`)**: floor and objects that never move, found
+  without prompts by depth carving over cameras and time; textured floor polygon,
+  coloured still-object meshes; exported in the same GLB.
 
 The milestone sections below describe the first (single-object) implementation;
 the README describes the current commands.

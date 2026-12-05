@@ -16,6 +16,9 @@ What is measured
 4. Jitter (mean vertex acceleration), tracking time.
 5. Route A baseline: the per-frame, occlusion-aware visual hull of each object
    (IoU, Chamfer) on the same data.
+6. Still part (if the static stage ran and ground truth exists): Chamfer of each
+   true still object inside the area to the nearest rebuilt one, and whether
+   still things OUTSIDE the area were left out as they should be.
 
 Outputs: eval/metrics.md, eval/metrics.csv, eval/plots/*.png, eval/report.json
 """
@@ -146,6 +149,8 @@ def run_eval(capture: Capture, loo: bool = False, loo_cams: list[int] | None = N
 
     if loo:
         res["loo"] = leave_one_camera_out(capture, list(objects), loo_cams, every)
+    if has_gt and (capture.static_dir / "report.json").exists():
+        res["still"] = eval_still(capture)
 
     # ---------------------------------------------------------------- plots
     ax_iou.set_xlabel("frame"); ax_iou.set_ylabel("silhouette IoU (mean over cameras)")
@@ -165,6 +170,9 @@ def run_eval(capture: Capture, loo: bool = False, loo_cams: list[int] | None = N
                 rows.append({"method": f"obj {k} {route}", **r[route]})
     for cam, d in res.get("loo", {}).items():
         rows.append({"method": f"loo {cam}", **d})
+    for name, d in res.get("still", {}).items():
+        if isinstance(d, dict) and "chamfer_mm" in d:
+            rows.append({"method": f"still {name}", "chamfer_mm": d["chamfer_mm"]})
     keys = sorted({k for r in rows for k in r if k != "method"})
     with open(out / "metrics.csv", "w", newline="") as f:
         w = csv.DictWriter(f, ["method"] + keys)
@@ -177,6 +185,24 @@ def run_eval(capture: Capture, loo: bool = False, loo_cams: list[int] | None = N
     (out / "metrics.md").write_text("\n".join(md) + "\n")
     capture.write_report(out, res)
     return res
+
+
+def eval_still(capture: Capture) -> dict:
+    """Still things against the ground truth (synthetic scenes)."""
+    import json
+    rebuilt = [load_mesh(p) for p in sorted(capture.static_dir.glob("still_*.ply"))]
+    out = {"rebuilt_objects": len(rebuilt)}
+    for d in json.loads(capture.path("gt", "static.json").read_text()):
+        g = capture.path("gt", "static", d["name"])
+        GV, GF = np.load(g / "verts.npy"), np.load(g / "faces.npy")
+        if d["inside_area"]:
+            ch = [M.chamfer_mm(v, f, GV, GF) for v, f in rebuilt]
+            out[d["name"]] = dict(inside_area=True, chamfer_mm=float(min(ch)) if ch else None)
+        else:
+            from scipy.spatial import cKDTree
+            near = [float(cKDTree(GV).query(v)[0].min()) for v, f in rebuilt]
+            out[d["name"]] = dict(inside_area=False, left_out=all(x > 0.1 for x in near))
+    return out
 
 
 def leave_one_camera_out(capture: Capture, ids, cams_out: list[int] | None = None, every: int = 3) -> dict:

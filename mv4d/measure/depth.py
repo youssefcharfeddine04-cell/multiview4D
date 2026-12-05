@@ -4,8 +4,8 @@ M5b - Depth maps: prediction (Depth Anything 3, GPU) and alignment to metres.
 A depth network predicts a depth for every pixel from the image alone. Its
 scale is unknown (or roughly known), so we fit it to depths we DO know:
 
-* the floor: for a pixel that sees the floor, the depth is where the pixel's ray
-  meets the plane y = 0 (exact, from calibration);
+* the floor: for a pixel that sees the capture area's floor, the depth is where
+  the pixel's ray meets the plane y = 0 (exact, from calibration);
 * the visual hull's front surface (all objects together): an upper bound of the
   objects (slightly too close to the camera), used with a low weight.
 
@@ -55,10 +55,19 @@ def align_depth(pred: np.ndarray, ref: np.ndarray, weight: np.ndarray, shift: bo
     return float(a), float(b)
 
 
-def align_to_scene(pred: np.ndarray, cam: Camera, fg: np.ndarray, hull_depth: np.ndarray):
+def align_to_scene(pred: np.ndarray, cam: Camera, fg: np.ndarray, hull_depth: np.ndarray | None = None,
+                   floor_ok: np.ndarray | None = None):
     """Metric depth for one camera: fit scale and shift on the floor (weight 1) and on the
-    union hull's front surface (weight 0.2), then apply them. Returns (depth, scale, shift)."""
+    union hull's front surface (weight 0.2), then apply them. Returns (depth, scale, shift).
+
+    floor_ok: pixels that see the capture area's floor (CaptureArea.floor_mask). Outside it a
+    pixel may show a wall, whose depth is not the floor's: those pixels are not used.
+    Still objects standing on the area's floor are outliers the robust fit ignores."""
     ref_floor = floor_depth(cam)
+    if floor_ok is not None:
+        ref_floor = np.where(floor_ok, ref_floor, np.nan)
+    if hull_depth is None:
+        hull_depth = np.full(fg.shape, np.nan)
     ref = np.where(fg, hull_depth, ref_floor)
     w = np.where(fg, 0.2, 1.0) * np.isfinite(ref)
     a, b = align_depth(pred, ref, w, shift=True)

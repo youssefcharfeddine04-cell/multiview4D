@@ -1,6 +1,7 @@
 """
 M5 stage: for every frame, one visual hull per object (occlusion-aware), metric
-depth from Depth Anything 3, and the depth points of each object.
+depth from Depth Anything 3, and the depth points of each object. Everything is
+carved inside the capture area (area.json: the square between the cameras).
 
 Writes, per object k, in measure/obj_kk/:
     hull_NNNNN.ply     the object's visual hull mesh
@@ -14,6 +15,7 @@ from typing import Callable
 
 import numpy as np
 
+from ..area import CaptureArea
 from ..io import Capture, save_mesh, save_points
 from ..render_cpu import rasterize
 from .depth import align_to_scene, predict_depth_da3
@@ -38,7 +40,9 @@ def run_measure(capture: Capture, resolution: int = 128, frames: list[int] | Non
 
     # one box for the whole take: union of the boxes found on a few frames
     sample = frames[::max(1, len(frames) // 5)]
-    boxes = [auto_box(cams, capture.read_masks(i)) for i in sample]
+    area = CaptureArea.of(capture)
+    floor_ok = [area.floor_mask(c) for c in cams]
+    boxes = [auto_box(cams, capture.read_masks(i), search=area.box()) for i in sample]
     box = (np.min([b[0] for b in boxes], 0), np.max([b[1] for b in boxes], 0))
     report = {"resolution": resolution, "box": [box[0].tolist(), box[1].tolist()], "objects": ids, "frames": {}}
 
@@ -52,9 +56,9 @@ def run_measure(capture: Capture, resolution: int = 128, frames: list[int] | Non
         uv_, uf_ = grid_to_mesh(union)
         preds = depth_fn([capture.read_frame(n, i) for n in names], cams, i)
         depths, scales = [], []
-        for c, p, lab in zip(cams, preds, labels):
+        for c, p, lab, fok in zip(cams, preds, labels, floor_ok):
             hull_depth = rasterize(c, uv_, uf_).depth
-            d, a, b = align_to_scene(np.asarray(p, float), c, lab > 0, hull_depth)
+            d, a, b = align_to_scene(np.asarray(p, float), c, lab > 0, hull_depth, fok)
             depths.append(d)
             scales.append((a, b))
 

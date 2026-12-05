@@ -159,3 +159,36 @@ def test_glb_export_roundtrip(tmp_path):
     assert len(g.meshes) == 2 and len(g.meshes[1].primitives[0].targets) == 5
     assert [c.target.node for c in g.animations[0].channels] == [0, 1]
     assert g.animations[0].channels[0].target.path == "weights"
+
+
+def test_capture_area_is_the_square_between_the_cameras():
+    from mv4d.area import CaptureArea
+    from synthetic.make_scene import make_cameras
+    a = CaptureArea.from_cameras(make_cameras(), margin=0.4, height=2.0)
+    assert np.allclose(np.sort(np.abs(a.polygon).max(1)), 1.6)          # cameras at 2 m, 0.4 m margin
+    inside = a.contains(np.array([[0, 0.3, 0], [0.6, 0.2, -0.6], [1.3, 0.6, 1.3], [0, 2.5, 0], [0, -0.5, 0]]))
+    assert inside.tolist() == [True, True, False, False, False]
+
+
+def test_depth_carving_finds_a_still_box():
+    """A box seen by 4 cameras with exact depth: carving must give the box, not a fat one."""
+    import trimesh
+    from mv4d.area import CaptureArea
+    from mv4d.measure.depth import floor_depth
+    from mv4d.render_cpu import rasterize
+    from mv4d.static.carve import depth_carve, split_objects
+    from synthetic.make_scene import make_cameras
+    cams = make_cameras(320, 240, focal=250)
+    area = CaptureArea.from_cameras(cams)
+    m = trimesh.creation.box((0.4, 0.3, 0.3))
+    V, F = np.asarray(m.vertices) + [0.2, 0.15, 0.1], np.asarray(m.faces)
+    views = []
+    for c in cams:
+        d = rasterize(c, V, F).depth
+        d = np.where(np.isfinite(d), d, floor_depth(c))
+        views.append((c, np.where(np.isfinite(d), d, 10.0), np.zeros(d.shape, bool)))
+    pieces = split_objects(depth_carve(area, views, voxel=0.02))
+    assert len(pieces) == 1
+    g = pieces[0]
+    size = np.array(g.occ.shape) * g.voxel
+    assert np.all(np.abs(size - [0.4, 0.3, 0.3]) < 0.05), size

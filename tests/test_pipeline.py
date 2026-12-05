@@ -17,7 +17,8 @@ from tests.fakes import fake_depth, fake_sam, fake_tracker, gt_objects
 
 @pytest.fixture(scope="module")
 def multi(tmp_path_factory):
-    """Two objects that pass in front of each other, masked by fake SAM (ids shuffled per camera)."""
+    """Two objects that pass in front of each other, masked by fake SAM (ids shuffled per camera),
+    a still stool inside the capture area and a pillar outside it."""
     cap = P.stage_synth(str(tmp_path_factory.mktemp("multi") / "scene"), "multi", frames=8,
                         width=480, height=360, lens=False)
     P.stage_masks(cap, ["box", "cylinder"], rest_frame=0, instance_fn=fake_sam(cap, seed=3))
@@ -71,6 +72,8 @@ def test_occlusion_aware_hulls_keep_hidden_parts(multi):
 
 def test_end_to_end_two_objects(multi):
     P.stage_measure(multi, resolution=64, depth_fn=fake_depth(multi))
+    rep = P.stage_static(multi, n_frames=4, depth_fn=fake_depth(multi))
+    assert len(rep["objects"]) == 1                  # the stool inside the area; the pillar outside is left out
     rep = multi.read_report(multi.measure_dir)
     for k in ("1", "2"):
         a = rep["objects"][k] if k in rep.get("objects", {}) else None
@@ -109,6 +112,11 @@ def test_end_to_end_two_objects(multi):
     P.stage_export(multi)
     assert (multi.export_dir / "animation.glb").exists() and (multi.export_dir / "viewer.html").exists()
     res = P.stage_eval(multi, every=4)
+    assert res["still"]["stool"]["chamfer_mm"] < 20
+    assert res["still"]["pillar"]["left_out"]
+    import pygltflib
+    g = pygltflib.GLTF2().load(str(multi.export_dir / "animation.glb"))
+    assert {"floor", "still_01"} <= {n.name for n in g.nodes}
     for k, r in res["objects"].items():
         assert r["route_c"]["mean_iou"] > 0.85
         assert r["route_c"]["chamfer_mm"] < r["route_a"]["chamfer_mm"]      # beats the per-frame hull

@@ -4,8 +4,10 @@ M9b - Animated GLB export (opens in Blender, three.js, Unity, Unreal, Windows 3D
 Each tracked object keeps the same triangles in every frame, so its animation is
 stored as MORPH TARGETS: the base mesh (frame 0) plus, for every frame, how far
 each vertex moved. An animation channel turns frame i's morph target fully on at
-time i / fps. All objects go into ONE file: one mesh, material (with its UV
-texture) and node per object, one animation driving them all.
+time i / fps. Still things (the floor of the capture area, still objects) are
+plain meshes without morph targets. Everything goes into ONE file: one mesh,
+material (with its texture or vertex colours) and node per object, one
+animation driving the moving ones.
 """
 from __future__ import annotations
 
@@ -20,7 +22,7 @@ def _pad4(b: bytes) -> bytes:
 
 
 def write_scene_glb(path: Path, objects: list[dict], fps: float = 30.0) -> Path:
-    """objects: [{"name", "verts" (T, V, 3), "faces" (F, 3), "appearance": dict or None}, ...]
+    """objects: [{"name", "verts" (T, V, 3) moving or (V, 3) still, "faces" (F, 3), "appearance": dict or None}, ...]
 
     appearance (from appearance.npz): "texture", "uvs", "vmap", "uv_faces" for a textured mesh,
     else "vertex_colors", else plain grey.
@@ -42,7 +44,8 @@ def write_scene_glb(path: Path, objects: list[dict], fps: float = 30.0) -> Path:
         return len(accessors) - 1
 
     FLOAT, UINT = g.FLOAT, g.UNSIGNED_INT
-    T = len(objects[0]["verts"])
+    moving = [o for o in objects if np.ndim(o["verts"]) == 3]
+    T = len(moving[0]["verts"]) if moving else 1
     times = (np.arange(T) / fps).astype(np.float32)
     i_t = add(times, FLOAT, g.SCALAR)
     accessors[i_t].min, accessors[i_t].max = [float(times[0])], [float(times[-1])]
@@ -51,10 +54,12 @@ def write_scene_glb(path: Path, objects: list[dict], fps: float = 30.0) -> Path:
     for obj in objects:
         app = obj.get("appearance")
         textured = app is not None and "texture" in app
+        still = np.ndim(obj["verts"]) == 2
+        verts = obj["verts"][None] if still else obj["verts"]
         if textured:                              # duplicated seam vertices from the UV unwrap
-            seq, tri = obj["verts"][:, app["vmap"]], app["uv_faces"]
+            seq, tri = verts[:, app["vmap"]], app["uv_faces"]
         else:
-            seq, tri = obj["verts"], obj["faces"]
+            seq, tri = verts, obj["faces"]
         seq = seq.astype(np.float32)
         base = seq[0]
         attrs = g.Attributes(POSITION=add(base, FLOAT, g.VEC3, g.ARRAY_BUFFER, minmax=True))
@@ -78,6 +83,11 @@ def write_scene_glb(path: Path, objects: list[dict], fps: float = 30.0) -> Path:
             pbr = g.PbrMetallicRoughness(metallicFactor=0.0, roughnessFactor=1.0)
         materials.append(g.Material(pbrMetallicRoughness=pbr, doubleSided=True))
         i_idx = add(tri.astype(np.uint32).ravel(), UINT, g.SCALAR, g.ELEMENT_ARRAY_BUFFER)
+        if still:
+            prim = g.Primitive(attributes=attrs, indices=i_idx, material=len(materials) - 1)
+            meshes.append(g.Mesh(primitives=[prim], name=obj["name"]))
+            nodes.append(g.Node(mesh=len(meshes) - 1, name=obj["name"]))
+            continue
         targets = [{"POSITION": add(seq[t] - base, FLOAT, g.VEC3, g.ARRAY_BUFFER, minmax=True)} for t in range(T)]
         prim = g.Primitive(attributes=attrs, indices=i_idx, material=len(materials) - 1, targets=targets)
         meshes.append(g.Mesh(primitives=[prim], weights=[1.0] + [0.0] * (T - 1), name=obj["name"]))
@@ -89,7 +99,7 @@ def write_scene_glb(path: Path, objects: list[dict], fps: float = 30.0) -> Path:
     gltf = g.GLTF2(scene=0, scenes=[g.Scene(nodes=list(range(len(nodes))))], nodes=nodes, meshes=meshes,
                    accessors=accessors, bufferViews=views, buffers=[g.Buffer(byteLength=len(blob))],
                    materials=materials, textures=textures, images=images, samplers=samplers,
-                   animations=[g.Animation(samplers=anim_samplers, channels=channels)])
+                   animations=[g.Animation(samplers=anim_samplers, channels=channels)] if channels else [])
     gltf.set_binary_blob(bytes(blob))
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)

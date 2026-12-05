@@ -12,7 +12,9 @@ rigid       : a textured box that moves and turns (motion = rotation + translati
 articulated : a standing cylinder that bends at a "joint" while turning
 soft        : a ball that squashes and stretches
 multi       : TWO objects - the bending cylinder, and a box that slides past it and hides
-              it from some cameras (tests the multi-object / occlusion pipeline)
+              it from some cameras (tests the multi-object / occlusion pipeline) - plus
+              two things that never move: a stool INSIDE the square between the cameras
+              (must be rebuilt by the static stage) and a pillar OUTSIDE it (must be ignored)
 
 Output (captures/<name>/)
 -------------------------
@@ -25,6 +27,7 @@ gt/objects.json                 the objects: id, kind, a SAM 3 prompt that descr
 gt/obj_XX/verts.npy, faces.npy  true mesh of object XX per frame (T, V, 3) and (F, 3)
 gt/obj_XX/colors.npy            its true vertex colours
 gt/masks/cam_XX/...             true LABEL masks (0 background, k = object k)
+gt/static/<name>/verts.npy ...  still things (multi scene), listed in gt/static.json
 
 Usage: python -m synthetic.make_scene --out captures/synth_rigid --scene rigid
 """
@@ -170,6 +173,21 @@ class Floor:
 _FLOOR_CACHE: dict = {}
 
 
+def static_props(seed: int = 7) -> list[dict]:
+    """Things that never move in the multi scene: a stool inside the capture area,
+    a pillar outside it (behind the line between cam_00 and cam_01)."""
+    out = []
+    for name, size, centre, inside in (("stool", (0.36, 0.42, 0.30), (0.62, 0.21, -0.62), True),
+                                       ("pillar", (0.25, 1.2, 0.25), (1.30, 0.60, 1.30), False)):
+        v, f = _dense(trimesh.creation.box(size), 0.03)
+        v = v + np.asarray(centre)
+        rng = np.random.default_rng(seed + len(out))
+        wood = np.array([150, 105, 60.0]) if inside else np.array([90, 140, 90.0])
+        stripes = 0.75 + 0.25 * np.sin(v @ rng.uniform(15, 40, 3))
+        out.append(dict(name=name, verts=v, faces=f, colors=wood * stripes[:, None], inside=inside))
+    return out
+
+
 def render_view(cam: Camera, floor: Floor, verts=None, faces=None, colors=None, ss: int = 2,
                 face_obj=None):
     """RGB image and label mask for one camera (supersampled by `ss` for smooth edges).
@@ -239,13 +257,18 @@ def make_scene(out: Path, scene: str = "multi", frames: int = 30, width: int = 9
         shutil.rmtree(out)
     if scene == "multi":
         objects = [Scene("articulated", offset=(-0.05, 0.0, -0.10), seed=1), Scene("crossing", offset=(0, 0, 0.25), seed=5)]
+        props = static_props()
     else:
-        objects = [Scene(scene)]
-    # merge all objects into one mesh for rendering, remembering which triangle belongs to which object
-    face_obj = np.concatenate([np.full(len(o.faces), k + 1) for k, o in enumerate(objects)])
-    starts = np.cumsum([0] + [len(o.rest) for o in objects])
-    faces_all = np.concatenate([o.faces + starts[k] for k, o in enumerate(objects)])
-    colors_all = np.concatenate([o.colors for o in objects])
+        objects, props = [Scene(scene)], []
+    # merge all objects into one mesh for rendering, remembering which triangle belongs to which
+    # object (still props: label 0, they are part of the background for the masks)
+    face_obj = np.concatenate([np.full(len(o.faces), k + 1) for k, o in enumerate(objects)]
+                              + [np.zeros(len(p["faces"]), int) for p in props])
+    starts = np.cumsum([0] + [len(o.rest) for o in objects] + [len(p["verts"]) for p in props])
+    faces_all = np.concatenate([o.faces + starts[k] for k, o in enumerate(objects)]
+                               + [p["faces"] + starts[len(objects) + j] for j, p in enumerate(props)])
+    colors_all = np.concatenate([o.colors for o in objects] + [p["colors"] for p in props])
+    prop_verts = [p["verts"] for p in props]
     cams = make_cameras(width, height, focal=750.0 * width / 960, perturb_deg=perturb_deg)
     floor = Floor()
     save_cameras(out / "gt" / "cameras.json", cams)
@@ -267,7 +290,8 @@ def make_scene(out: Path, scene: str = "multi", frames: int = 30, width: int = 9
         for k, v in enumerate(vs):
             all_verts[k].append(v)
         for cam in cams:
-            img, labels = render_view(cam, floor, np.concatenate(vs), faces_all, colors_all, ss=ss, face_obj=face_obj)
+            img, labels = render_view(cam, floor, np.concatenate(vs + prop_verts), faces_all, colors_all, ss=ss,
+                                      face_obj=face_obj)
             write_rgb(out / "frames" / cam.name / f"frame_{t:05d}.png", img)
             write_labels(out / "gt" / "masks" / cam.name / f"frame_{t:05d}.png", labels)
 
@@ -281,6 +305,15 @@ def make_scene(out: Path, scene: str = "multi", frames: int = 30, width: int = 9
         info.append({"id": k + 1, "kind": o.kind, "prompt": Scene.PROMPTS[o.kind]})
     import json
     (out / "gt" / "objects.json").write_text(json.dumps({"scene": scene, "frames": frames, "objects": info}, indent=2))
+    for p in props:
+        d = out / "gt" / "static" / p["name"]
+        d.mkdir(parents=True, exist_ok=True)
+        np.save(d / "verts.npy", p["verts"].astype(np.float32))
+        np.save(d / "faces.npy", p["faces"])
+        np.save(d / "colors.npy", np.clip(p["colors"], 0, 255).astype(np.uint8))
+    if props:
+        (out / "gt" / "static.json").write_text(json.dumps(
+            [{"name": p["name"], "inside_area": p["inside"]} for p in props], indent=2))
     return out
 
 

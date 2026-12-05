@@ -56,6 +56,8 @@ class Capture:
     @property
     def appearance_dir(self) -> Path: return self.path("appearance")
     @property
+    def static_dir(self) -> Path: return self.path("static")
+    @property
     def export_dir(self) -> Path: return self.path("export")
     @property
     def eval_dir(self) -> Path: return self.path("eval")

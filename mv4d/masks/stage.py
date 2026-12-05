@@ -15,6 +15,7 @@ from typing import Callable
 
 import numpy as np
 
+from ..area import CaptureArea, write_previews
 from ..io import Capture, read_rgb, write_labels, write_rgb
 from .associate import apply_mapping, associate
 from .refine import clean_labels, contact_sheet, label_stats
@@ -54,7 +55,9 @@ def run_masks(capture: Capture, prompts: list[str], rest_frame: int = 0,
 
     # 2. match objects across cameras, starting the search at the rest frame
     candidates = [rest_frame] + [t for t in range(0, T, max(1, T // 30)) if t != rest_frame]
-    assoc = associate(cams, raw_seq, candidates)
+    area = CaptureArea.of(capture)                # only objects inside the square between the cameras
+    write_previews(capture, area, rest_frame)
+    assoc = associate(cams, raw_seq, candidates, area=area)
 
     # 3. global labels, cleaned per frame (SAM's video memory already keeps them stable over time)
     report = {"prompts": prompts, "reference_frame": assoc["frame"], "n_objects": assoc["n_objects"],
