@@ -25,10 +25,15 @@ def iou(a: np.ndarray, b: np.ndarray) -> float:
     return float(np.logical_and(a, b).sum() / u) if u else 1.0
 
 
-def silhouette_iou(cam: Camera, verts, faces, mask, scale: float = 0.5) -> float:
+def silhouette_iou(cam: Camera, verts, faces, mask, ignore=None, scale: float = 0.5) -> float:
+    """IoU of the mesh's silhouette with a mask. Pixels in `ignore` (another object in front,
+    where this one may be hidden) are left out of both."""
     cs = cam.scaled(scale)
-    r = rasterize(cs, verts, faces).mask
-    m = cv2.resize(mask.astype(np.uint8), (cs.width, cs.height), interpolation=cv2.INTER_NEAREST) > 0
+    small = lambda x: cv2.resize(x.astype(np.uint8), (cs.width, cs.height), interpolation=cv2.INTER_NEAREST) > 0
+    r, m = rasterize(cs, verts, faces).mask, small(mask)
+    if ignore is not None:
+        keep = ~small(ignore)
+        r, m = r & keep, m & keep
     return iou(r, m)
 
 
@@ -67,7 +72,7 @@ def chamfer_mm(va, fa, vb, fb, n: int = 5000, seed: int = 0) -> float:
 
 
 def render_appearance(cam: Camera, verts, faces, appearance: dict | None, background=None):
-    """Render the mesh with its texture (preferred) or vertex colours. Returns RGB and mask."""
+    """Render the mesh with its texture (preferred) or vertex colours. Returns RGB, mask, depth."""
     if appearance is not None and "texture" in appearance:
         vm, uvf, uvs = appearance["vmap"], appearance["uv_faces"], appearance["uvs"]
         r = rasterize(cam, verts[vm], uvf)
@@ -80,7 +85,19 @@ def render_appearance(cam: Camera, verts, faces, appearance: dict | None, backgr
         img = shade_vertex_colors(r, faces, cols.astype(float))
     if background is not None:
         img[~r.mask] = background[~r.mask]
-    return img, r.mask
+    return img, r.mask, r.depth
+
+
+def render_scene(cam: Camera, objects: list, background: np.ndarray):
+    """Render several objects [(verts, faces, appearance), ...] into one image: at each pixel
+    the nearest object wins (z-buffer). Returns RGB and the mask of all objects."""
+    img = background.copy()
+    zbuf = np.full(background.shape[:2], np.inf)
+    for verts, faces, app in objects:
+        im, m, d = render_appearance(cam, verts, faces, app)
+        front = m & (d < zbuf)
+        img[front], zbuf[front] = im[front], d[front]
+    return img, np.isfinite(zbuf)
 
 
 def bbox_crop(*imgs, mask):

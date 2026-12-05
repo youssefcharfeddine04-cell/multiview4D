@@ -6,8 +6,8 @@ scale is unknown (or roughly known), so we fit it to depths we DO know:
 
 * the floor: for a pixel that sees the floor, the depth is where the pixel's ray
   meets the plane y = 0 (exact, from calibration);
-* the visual hull's front surface: an upper bound of the object (slightly too
-  close to the camera), used with a low weight.
+* the visual hull's front surface (all objects together): an upper bound of the
+  objects (slightly too close to the camera), used with a low weight.
 
     depth_metric = scale * depth_pred (+ shift)
 
@@ -55,6 +55,19 @@ def align_depth(pred: np.ndarray, ref: np.ndarray, weight: np.ndarray, shift: bo
     return float(a), float(b)
 
 
+def align_to_scene(pred: np.ndarray, cam: Camera, fg: np.ndarray, hull_depth: np.ndarray):
+    """Metric depth for one camera: fit scale and shift on the floor (weight 1) and on the
+    union hull's front surface (weight 0.2), then apply them. Returns (depth, scale, shift)."""
+    ref_floor = floor_depth(cam)
+    ref = np.where(fg, hull_depth, ref_floor)
+    w = np.where(fg, 0.2, 1.0) * np.isfinite(ref)
+    a, b = align_depth(pred, ref, w, shift=True)
+    return a * pred + b, a, b
+
+
+_DA3 = {}
+
+
 def predict_depth_da3(images: list[np.ndarray], cams: list[Camera] | None = None,
                       model: str = "depth-anything/DA3-BASE", device: str = "cuda") -> list[np.ndarray]:
     """Depth Anything 3 (GPU). NOT tested in the CPU build environment.
@@ -70,7 +83,9 @@ def predict_depth_da3(images: list[np.ndarray], cams: list[Camera] | None = None
         from depth_anything_3.api import DepthAnything3
     except ImportError as e:
         raise ImportError("Depth Anything 3 not installed: pip install depth-anything-3 (GPU machine)") from e
-    net = DepthAnything3.from_pretrained(model).to(torch.device(device))
+    if model not in _DA3:                       # load once, reuse for every frame
+        _DA3[model] = DepthAnything3.from_pretrained(model).to(torch.device(device))
+    net = _DA3[model]
     kwargs = {}
     if cams is not None:
         ext = np.stack([np.hstack([c.R, c.t[:, None]]) for c in cams]).astype(np.float32)

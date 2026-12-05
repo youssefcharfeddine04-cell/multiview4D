@@ -6,6 +6,32 @@ This file is the implementation plan for Claude Code. Read it fully before writi
 
 ---
 
+## Update: several objects, main pipeline only
+
+The code now follows only the main (GPU) pipeline and handles several objects
+that may hide each other. The CPU alternatives were removed (empty-scene masks,
+SAM 2, the no-depth mode, optical-flow tracks, the generic hull template, flash
+sync, floor-only lens calibration, `learning/`). Changes:
+
+* **Masks (M4)**: SAM 3.1 instances for each prompt; one id per object in all
+  cameras (union hull split into 3D blobs, Hungarian matching at the rest frame);
+  label masks (0 background, k object k); `objects.json` at the capture root.
+* **Measure (M5)**: occlusion-aware hulls: only background carves the union hull,
+  then each voxel goes to the object seen in front (z-buffer per pixel); depth
+  fused per object. Outputs in `measure/obj_kk/`.
+* **Template (M6)**: one per object, type from `objects.json` (person | ai | rigid);
+  rigid fusion lets pixels of other objects abstain.
+* **Tracks (M7)**: CoTracker3 per object, queries on visible template vertices.
+* **Tracking (M7)**: per object; outline term only next to background, photometric
+  term only on this object's pixels, IoU ignores occluder pixels.
+* **Appearance, export, eval (M8-M10)**: per object; one GLB with all objects;
+  per-object metrics matched to the ground truth; Route A per object.
+* **Tests**: a two-object synthetic scene with occlusions (`synth --scene multi`);
+  GPU models replaced by ground-truth stand-ins in `tests/fakes.py`.
+
+The milestone sections below describe the first (single-object) implementation;
+the README describes the current commands.
+
 ## Status (first implementation)
 
 | Milestone | Status | Measured on synthetic scenes |

@@ -11,8 +11,9 @@ frame (GauSTAR / MaGS idea):
     scale    = learned, relative to the triangle's size
 
 Because everything is relative to the triangle, the Gaussians move with the
-tracked mesh automatically. Training uses all frames of 3 cameras; the 4th is
-held out for evaluation. Loss: L1 + 0.2 D-SSIM on masked images + alpha vs mask.
+tracked mesh automatically. One set of Gaussians per object. Training uses all
+frames of 3 cameras; the 4th is held out for evaluation. Loss: L1 on the pixels
+that show this object + rendered opacity vs the object's mask.
 """
 from __future__ import annotations
 
@@ -76,7 +77,7 @@ class MeshGaussians(torch.nn.Module):
         return mean, mat_to_quat(R), scales, torch.sigmoid(self.opacity_logit), self.colour.clamp(0, 1)
 
 
-def train(capture: Capture, verts_seq: np.ndarray, faces: np.ndarray, train_cams: list[int],
+def train(capture: Capture, obj: int, verts_seq: np.ndarray, faces: np.ndarray, train_cams: list[int],
           iters: int = 15000, device: str = "cuda") -> MeshGaussians:
     from gsplat import rasterization            # pip install gsplat (CUDA)
     cams = [capture.cameras()[i] for i in train_cams]
@@ -96,7 +97,7 @@ def train(capture: Capture, verts_seq: np.ndarray, faces: np.ndarray, train_cams
         K = torch.tensor(c.K, dtype=torch.float32, device=device)
         img, alpha, _ = rasterization(mean, quat, scale, opa, col, viewmat[None], K[None], c.width, c.height)
         gt = torch.tensor(capture.read_frame(names[k], t), device=device).float() / 255
-        m = torch.tensor(capture.read_mask(names[k], t), device=device).float()
+        m = torch.tensor(capture.read_mask(names[k], t, obj), device=device).float()   # this object's pixels
         loss = ((img[0] - gt).abs() * m[..., None]).mean() + 0.5 * ((alpha[0, ..., 0] - m) ** 2).mean()
         opt.zero_grad(); loss.backward(); opt.step()
     return model

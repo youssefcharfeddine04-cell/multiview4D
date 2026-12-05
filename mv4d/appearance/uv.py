@@ -6,7 +6,8 @@ M8a - Texture: one image (UV atlas) that is wrapped around the tracked mesh.
 2. For every texel (texture pixel) we know its triangle and barycentric
    position, so at every frame we know its 3D position on the tracked mesh.
 3. Project it into each camera; if the camera sees it (depth test against the
-   rendered mesh, inside the mask), take the colour there. Weight each
+   rendered mesh, AND the pixel shows this object, not another one in front),
+   take the colour there. Weight each
    observation by how frontally the camera sees the surface.
 4. Average over cameras and frames; correct each camera's brightness (gain)
    so the 4 phones blend without visible seams; fill unseen texels.
@@ -79,7 +80,7 @@ def blend(samples: list[tuple[np.ndarray, np.ndarray]], gain_correction: bool = 
     return col, w.sum(0), gains
 
 
-def bake(capture: Capture, verts_seq: np.ndarray, faces: np.ndarray, size: int = 1024,
+def bake(capture: Capture, obj: int, verts_seq: np.ndarray, faces: np.ndarray, size: int = 1024,
          frames: list[int] | None = None, cam_subset: list[int] | None = None) -> dict:
     """Texture atlas + per-vertex colours from the tracked mesh sequence."""
     cams_all = capture.cameras()
@@ -103,7 +104,7 @@ def bake(capture: Capture, verts_seq: np.ndarray, faces: np.ndarray, size: int =
             np.add.at(vn, faces[:, i], fn)
         vn /= np.maximum(np.linalg.norm(vn, axis=1, keepdims=True), 1e-12)
         imgs = [capture.read_frame(n, t) for n in names]
-        masks = [capture.read_mask(n, t) for n in names]
+        masks = [capture.read_mask(n, t, obj) for n in names]      # pixels that show THIS object
         # texels: position on the ORIGINAL faces (uv_faces index duplicated vertices -> vmap)
         Vuv = V[vmap]
         X = np.einsum("nk,nkc->nc", tb, Vuv[uv_faces[tf]])

@@ -11,16 +11,20 @@ Scenes
 rigid       : a textured box that moves and turns (motion = rotation + translation)
 articulated : a standing cylinder that bends at a "joint" while turning
 soft        : a ball that squashes and stretches
+multi       : TWO objects - the bending cylinder, and a box that slides past it and hides
+              it from some cameras (tests the multi-object / occlusion pipeline)
 
 Output (captures/<name>/)
 -------------------------
 frames/cam_XX/frame_NNNNN.png   synced RGB frames (as if sync were already done)
 empty/cam_XX/frame_00000.png    empty scene (board on the floor, no object)
 board/cam_XX/frame_00000.png    board clip (same as empty here)
+lens/cam_XX/frame_NNNNN.png     lens-calibration views (board held in front of each camera)
 gt/cameras.json                 true cameras
-gt/verts.npy, gt/faces.npy      true mesh per frame (T, V, 3) and (F, 3)
-gt/colors.npy                   true vertex colours
-gt/masks/cam_XX/...             true object masks
+gt/objects.json                 the objects: id, kind, a SAM 3 prompt that describes it
+gt/obj_XX/verts.npy, faces.npy  true mesh of object XX per frame (T, V, 3) and (F, 3)
+gt/obj_XX/colors.npy            its true vertex colours
+gt/masks/cam_XX/...             true LABEL masks (0 background, k = object k)
 
 Usage: python -m synthetic.make_scene --out captures/synth_rigid --scene rigid
 """
@@ -37,7 +41,7 @@ import trimesh
 
 from mv4d.calib.board import PRESETS, board_image
 from mv4d.cameras import Camera, rotation_y, rodrigues, save_cameras
-from mv4d.io import write_mask, write_rgb
+from mv4d.io import write_labels, write_rgb
 from mv4d.render_cpu import rasterize, shade_uv_texture, shade_vertex_colors
 
 BACKGROUND = (175, 182, 190)          # "wall" colour behind the floor
@@ -65,11 +69,17 @@ def _surface_colors(p: np.ndarray, seed: int = 0) -> np.ndarray:
 
 
 class Scene:
-    """Rest mesh + a function giving the vertices at time s in [0, 1]."""
+    """Rest mesh + a function giving the vertices at time s in [0, 1].
 
-    def __init__(self, kind: str):
+    offset: where the object stands (added to every frame), so several objects can share a scene.
+    """
+
+    PROMPTS = {"rigid": "box", "articulated": "cylinder", "soft": "ball", "crossing": "box"}
+
+    def __init__(self, kind: str, offset=(0.0, 0.0, 0.0), seed: int = 1):
         self.kind = kind
-        if kind == "rigid":
+        self.offset = np.asarray(offset, float)
+        if kind in ("rigid", "crossing"):
             v, f = _dense(trimesh.creation.box((0.34, 0.22, 0.18)), 0.03)
         elif kind == "articulated":
             v, f = _dense(trimesh.creation.capsule(height=0.46, radius=0.075, count=[24, 24]), 0.03)
@@ -83,10 +93,18 @@ class Scene:
         else:
             raise ValueError(kind)
         self.rest, self.faces = v, f
-        self.colors = _surface_colors(v, seed=1)
+        self.colors = _surface_colors(v, seed=seed)
 
     def verts(self, s: float) -> np.ndarray:
+        return self._verts(s) + self.offset
+
+    def _verts(self, s: float) -> np.ndarray:
         v = self.rest.copy()
+        if self.kind == "crossing":
+            # slides from x = +0.55 to x = -0.55 in front of the scene centre (towards cam_00), turning
+            c0 = v.mean(0)
+            centre = np.array([0.55 - 1.1 * s, 0.25, 0.0])
+            return (v - c0) @ rotation_y(90 * s).T + centre
         if self.kind == "rigid":
             c0 = v.mean(0)
             R = rotation_y(120 * s) @ rodrigues(np.array([np.radians(20) * np.sin(2 * np.pi * s), 0, 0]))
@@ -152,8 +170,13 @@ class Floor:
 _FLOOR_CACHE: dict = {}
 
 
-def render_view(cam: Camera, floor: Floor, verts=None, faces=None, colors=None, ss: int = 2):
-    """RGB image and object mask for one camera (supersampled by `ss` for smooth edges)."""
+def render_view(cam: Camera, floor: Floor, verts=None, faces=None, colors=None, ss: int = 2,
+                face_obj=None):
+    """RGB image and label mask for one camera (supersampled by `ss` for smooth edges).
+
+    face_obj: object id of every triangle (several objects merged into one mesh); the label
+              of a pixel is the id of the NEAREST object there, so occlusions are exact.
+    """
     c = cam.scaled(ss)
     key = (id(floor), cam.name, ss)
     if key not in _FLOOR_CACHE:                     # the floor never moves: render it once
@@ -161,16 +184,23 @@ def render_view(cam: Camera, floor: Floor, verts=None, faces=None, colors=None, 
         _FLOOR_CACHE[key] = (rf.depth, shade_uv_texture(rf, floor.face_uvs, floor.texture, BACKGROUND))
     floor_depth, floor_img = _FLOOR_CACHE[key]
     img = floor_img.copy()
-    mask = np.zeros(img.shape[:2], bool)
+    labels = np.zeros(img.shape[:2], np.uint8)
     if verts is not None:
         ro = rasterize(c, verts, faces)
         front = ro.mask & (ro.depth < floor_depth)
         obj = shade_vertex_colors(ro, faces, colors)
         img[front] = obj[front]
-        mask = front
+        fo = np.ones(len(faces), np.uint8) if face_obj is None else np.asarray(face_obj, np.uint8)
+        labels[front] = fo[ro.face_id[front]]
     img = cv2.resize(img, (cam.width, cam.height), interpolation=cv2.INTER_AREA)
-    mask = cv2.resize(mask.astype(np.float32), (cam.width, cam.height), interpolation=cv2.INTER_AREA) > 0.5
-    return img, mask
+    # majority label per output pixel: render each label as a coverage map, keep the best (>= 50 %)
+    small = np.zeros((cam.height, cam.width), np.uint8)
+    best = np.full((cam.height, cam.width), 0.5, np.float32)
+    for k in np.unique(labels[labels > 0]):
+        cov = cv2.resize((labels == k).astype(np.float32), (cam.width, cam.height), interpolation=cv2.INTER_AREA)
+        take = cov >= best
+        small[take], best[take] = k, cov[take]
+    return img, small
 
 
 def render_lens_clip(cam: Camera, n: int = 15, seed: int = 0, ss: int = 2) -> list[np.ndarray]:
@@ -202,12 +232,20 @@ def render_lens_clip(cam: Camera, n: int = 15, seed: int = 0, ss: int = 2) -> li
 
 
 # ====================================================================== main
-def make_scene(out: Path, scene: str = "rigid", frames: int = 30, width: int = 960, height: int = 720,
+def make_scene(out: Path, scene: str = "multi", frames: int = 30, width: int = 960, height: int = 720,
                perturb_deg: float = 0.0, ss: int = 2, with_calib: bool = False, lens: bool = True) -> Path:
     out = Path(out)
     if out.exists():
         shutil.rmtree(out)
-    sc = Scene(scene)
+    if scene == "multi":
+        objects = [Scene("articulated", offset=(-0.05, 0.0, -0.10), seed=1), Scene("crossing", offset=(0, 0, 0.25), seed=5)]
+    else:
+        objects = [Scene(scene)]
+    # merge all objects into one mesh for rendering, remembering which triangle belongs to which object
+    face_obj = np.concatenate([np.full(len(o.faces), k + 1) for k, o in enumerate(objects)])
+    starts = np.cumsum([0] + [len(o.rest) for o in objects])
+    faces_all = np.concatenate([o.faces + starts[k] for k, o in enumerate(objects)])
+    colors_all = np.concatenate([o.colors for o in objects])
     cams = make_cameras(width, height, focal=750.0 * width / 960, perturb_deg=perturb_deg)
     floor = Floor()
     save_cameras(out / "gt" / "cameras.json", cams)
@@ -222,19 +260,27 @@ def make_scene(out: Path, scene: str = "rigid", frames: int = 30, width: int = 9
             for i, im in enumerate(render_lens_clip(cam, seed=int(cam.name[-2:]))):
                 write_rgb(out / "lens" / cam.name / f"frame_{i:05d}.png", im)
 
-    all_verts = []
+    all_verts = [[] for _ in objects]
     for t in range(frames):
-        v = sc.verts(t / max(frames - 1, 1))
-        all_verts.append(v)
+        s = t / max(frames - 1, 1)
+        vs = [o.verts(s) for o in objects]
+        for k, v in enumerate(vs):
+            all_verts[k].append(v)
         for cam in cams:
-            img, mask = render_view(cam, floor, v, sc.faces, sc.colors, ss=ss)
+            img, labels = render_view(cam, floor, np.concatenate(vs), faces_all, colors_all, ss=ss, face_obj=face_obj)
             write_rgb(out / "frames" / cam.name / f"frame_{t:05d}.png", img)
-            write_mask(out / "gt" / "masks" / cam.name / f"frame_{t:05d}.png", mask)
+            write_labels(out / "gt" / "masks" / cam.name / f"frame_{t:05d}.png", labels)
 
-    np.save(out / "gt" / "verts.npy", np.asarray(all_verts, np.float32))
-    np.save(out / "gt" / "faces.npy", sc.faces)
-    np.save(out / "gt" / "colors.npy", sc.colors.astype(np.uint8))
-    (out / "gt" / "scene.txt").write_text(f"scene={scene} frames={frames} size={width}x{height}\n")
+    info = []
+    for k, o in enumerate(objects):
+        d = out / "gt" / f"obj_{k + 1:02d}"
+        d.mkdir(parents=True, exist_ok=True)
+        np.save(d / "verts.npy", np.asarray(all_verts[k], np.float32))
+        np.save(d / "faces.npy", o.faces)
+        np.save(d / "colors.npy", o.colors.astype(np.uint8))
+        info.append({"id": k + 1, "kind": o.kind, "prompt": Scene.PROMPTS[o.kind]})
+    import json
+    (out / "gt" / "objects.json").write_text(json.dumps({"scene": scene, "frames": frames, "objects": info}, indent=2))
     return out
 
 
@@ -282,7 +328,7 @@ def make_raw_videos(capture: Path, offsets_s=(0.0, 0.43, 0.21, 0.67), fps: int =
 def main():
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("--out", required=True)
-    p.add_argument("--scene", choices=["rigid", "articulated", "soft"], default="rigid")
+    p.add_argument("--scene", choices=["rigid", "articulated", "soft", "multi"], default="multi")
     p.add_argument("--frames", type=int, default=30)
     p.add_argument("--width", type=int, default=960)
     p.add_argument("--height", type=int, default=720)

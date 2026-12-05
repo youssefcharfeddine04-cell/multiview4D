@@ -1,10 +1,11 @@
 """
 M9b - Animated GLB export (opens in Blender, three.js, Unity, Unreal, Windows 3D Viewer).
 
-The tracked mesh keeps the same triangles in every frame, so the animation is
+Each tracked object keeps the same triangles in every frame, so its animation is
 stored as MORPH TARGETS: the base mesh (frame 0) plus, for every frame, how far
-each vertex moved. An animation channel turns frame i's morph target fully on
-at time i / fps. Optionally the UV texture is embedded.
+each vertex moved. An animation channel turns frame i's morph target fully on at
+time i / fps. All objects go into ONE file: one mesh, material (with its UV
+texture) and node per object, one animation driving them all.
 """
 from __future__ import annotations
 
@@ -18,32 +19,22 @@ def _pad4(b: bytes) -> bytes:
     return b + b"\x00" * ((4 - len(b) % 4) % 4)
 
 
-def write_animated_glb(path: Path, verts_seq: np.ndarray, faces: np.ndarray, fps: float = 30.0,
-                       uvs: np.ndarray | None = None, vmap: np.ndarray | None = None,
-                       uv_faces: np.ndarray | None = None, texture: np.ndarray | None = None,
-                       vertex_colors: np.ndarray | None = None) -> Path:
+def write_scene_glb(path: Path, objects: list[dict], fps: float = 30.0) -> Path:
+    """objects: [{"name", "verts" (T, V, 3), "faces" (F, 3), "appearance": dict or None}, ...]
+
+    appearance (from appearance.npz): "texture", "uvs", "vmap", "uv_faces" for a textured mesh,
+    else "vertex_colors", else plain grey.
+    """
     import pygltflib as g
     from PIL import Image
 
-    if texture is not None:                      # textured: duplicated seam vertices from the UV unwrap
-        seq = verts_seq[:, vmap]
-        tri = uv_faces
-        tex_uv = np.c_[uvs[:, 0], 1 - uvs[:, 1]].astype(np.float32)   # glTF: v = 0 at the top of the image
-        colors = None
-    else:
-        seq, tri, tex_uv = verts_seq, faces, None
-        colors = None if vertex_colors is None else (vertex_colors[:, :3] / 255.0).astype(np.float32)
-    seq = seq.astype(np.float32)
-    base = seq[0]
-    T = len(seq)
-
     blob = bytearray()
     views, accessors = [], []
+    meshes, nodes, materials, textures, images, samplers, channels, anim_samplers = [], [], [], [], [], [], [], []
 
     def add(data: np.ndarray, comp, typ, target=None, minmax=False) -> int:
-        b = _pad4(np.ascontiguousarray(data).tobytes())
         views.append(g.BufferView(buffer=0, byteOffset=len(blob), byteLength=len(data.tobytes()), target=target))
-        blob.extend(b)
+        blob.extend(_pad4(np.ascontiguousarray(data).tobytes()))
         acc = g.Accessor(bufferView=len(views) - 1, componentType=comp, count=len(data), type=typ)
         if minmax:
             acc.min, acc.max = data.min(0).tolist(), data.max(0).tolist()
@@ -51,47 +42,54 @@ def write_animated_glb(path: Path, verts_seq: np.ndarray, faces: np.ndarray, fps
         return len(accessors) - 1
 
     FLOAT, UINT = g.FLOAT, g.UNSIGNED_INT
-    i_idx = add(tri.astype(np.uint32).ravel(), UINT, g.SCALAR, g.ELEMENT_ARRAY_BUFFER)
-    i_pos = add(base, FLOAT, g.VEC3, g.ARRAY_BUFFER, minmax=True)
-    attrs = g.Attributes(POSITION=i_pos)
-    if tex_uv is not None:
-        attrs.TEXCOORD_0 = add(tex_uv, FLOAT, g.VEC2, g.ARRAY_BUFFER)
-    if colors is not None:
-        attrs.COLOR_0 = add(colors, FLOAT, g.VEC3, g.ARRAY_BUFFER)
-    targets = []
-    for t in range(T):
-        d = seq[t] - base
-        targets.append({"POSITION": add(d, FLOAT, g.VEC3, g.ARRAY_BUFFER, minmax=True)})
-
-    materials, textures, images, samplers = [], [], [], []
-    if texture is not None:
-        buf = io.BytesIO()
-        Image.fromarray(texture).save(buf, "PNG")
-        png = buf.getvalue()
-        views.append(g.BufferView(buffer=0, byteOffset=len(blob), byteLength=len(png)))
-        blob.extend(_pad4(png))
-        images.append(g.Image(bufferView=len(views) - 1, mimeType="image/png"))
-        samplers.append(g.Sampler())
-        textures.append(g.Texture(source=0, sampler=0))
-        materials.append(g.Material(pbrMetallicRoughness=g.PbrMetallicRoughness(
-            baseColorTexture=g.TextureInfo(index=0), metallicFactor=0.0, roughnessFactor=1.0), doubleSided=True))
-    else:
-        materials.append(g.Material(pbrMetallicRoughness=g.PbrMetallicRoughness(
-            metallicFactor=0.0, roughnessFactor=1.0), doubleSided=True))
-
-    prim = g.Primitive(attributes=attrs, indices=i_idx, material=0, targets=targets)
-    mesh = g.Mesh(primitives=[prim], weights=[1.0] + [0.0] * (T - 1))
-    # animation: at time i/fps only morph target i is on (linear blend between frames)
+    T = len(objects[0]["verts"])
     times = (np.arange(T) / fps).astype(np.float32)
-    weights = np.eye(T, dtype=np.float32).ravel()
     i_t = add(times, FLOAT, g.SCALAR)
     accessors[i_t].min, accessors[i_t].max = [float(times[0])], [float(times[-1])]
-    i_w = add(weights, FLOAT, g.SCALAR)
-    anim = g.Animation(samplers=[g.AnimationSampler(input=i_t, output=i_w, interpolation="LINEAR")],
-                       channels=[g.AnimationChannel(sampler=0, target=g.AnimationChannelTarget(node=0, path="weights"))])
-    gltf = g.GLTF2(scene=0, scenes=[g.Scene(nodes=[0])], nodes=[g.Node(mesh=0, name="tracked_object")],
-                   meshes=[mesh], accessors=accessors, bufferViews=views, buffers=[g.Buffer(byteLength=len(blob))],
-                   materials=materials, textures=textures, images=images, samplers=samplers, animations=[anim])
+    i_w = add(np.eye(T, dtype=np.float32).ravel(), FLOAT, g.SCALAR)     # frame i -> only target i is on
+
+    for obj in objects:
+        app = obj.get("appearance")
+        textured = app is not None and "texture" in app
+        if textured:                              # duplicated seam vertices from the UV unwrap
+            seq, tri = obj["verts"][:, app["vmap"]], app["uv_faces"]
+        else:
+            seq, tri = obj["verts"], obj["faces"]
+        seq = seq.astype(np.float32)
+        base = seq[0]
+        attrs = g.Attributes(POSITION=add(base, FLOAT, g.VEC3, g.ARRAY_BUFFER, minmax=True))
+        if textured:
+            uv = np.c_[app["uvs"][:, 0], 1 - app["uvs"][:, 1]].astype(np.float32)   # glTF: v = 0 at the top
+            attrs.TEXCOORD_0 = add(uv, FLOAT, g.VEC2, g.ARRAY_BUFFER)
+            buf = io.BytesIO()
+            Image.fromarray(app["texture"]).save(buf, "PNG")
+            png = buf.getvalue()
+            views.append(g.BufferView(buffer=0, byteOffset=len(blob), byteLength=len(png)))
+            blob.extend(_pad4(png))
+            images.append(g.Image(bufferView=len(views) - 1, mimeType="image/png"))
+            if not samplers:
+                samplers.append(g.Sampler())
+            textures.append(g.Texture(source=len(images) - 1, sampler=0))
+            pbr = g.PbrMetallicRoughness(baseColorTexture=g.TextureInfo(index=len(textures) - 1),
+                                         metallicFactor=0.0, roughnessFactor=1.0)
+        else:
+            if app is not None and "vertex_colors" in app:
+                attrs.COLOR_0 = add((app["vertex_colors"][:, :3] / 255.0).astype(np.float32), FLOAT, g.VEC3, g.ARRAY_BUFFER)
+            pbr = g.PbrMetallicRoughness(metallicFactor=0.0, roughnessFactor=1.0)
+        materials.append(g.Material(pbrMetallicRoughness=pbr, doubleSided=True))
+        i_idx = add(tri.astype(np.uint32).ravel(), UINT, g.SCALAR, g.ELEMENT_ARRAY_BUFFER)
+        targets = [{"POSITION": add(seq[t] - base, FLOAT, g.VEC3, g.ARRAY_BUFFER, minmax=True)} for t in range(T)]
+        prim = g.Primitive(attributes=attrs, indices=i_idx, material=len(materials) - 1, targets=targets)
+        meshes.append(g.Mesh(primitives=[prim], weights=[1.0] + [0.0] * (T - 1), name=obj["name"]))
+        nodes.append(g.Node(mesh=len(meshes) - 1, name=obj["name"]))
+        anim_samplers.append(g.AnimationSampler(input=i_t, output=i_w, interpolation="LINEAR"))
+        channels.append(g.AnimationChannel(sampler=len(anim_samplers) - 1,
+                                           target=g.AnimationChannelTarget(node=len(nodes) - 1, path="weights")))
+
+    gltf = g.GLTF2(scene=0, scenes=[g.Scene(nodes=list(range(len(nodes))))], nodes=nodes, meshes=meshes,
+                   accessors=accessors, bufferViews=views, buffers=[g.Buffer(byteLength=len(blob))],
+                   materials=materials, textures=textures, images=images, samplers=samplers,
+                   animations=[g.Animation(samplers=anim_samplers, channels=channels)])
     gltf.set_binary_blob(bytes(blob))
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)

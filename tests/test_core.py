@@ -149,10 +149,13 @@ def test_rigid_motion_rotation():
 def test_glb_export_roundtrip(tmp_path):
     import pygltflib
     import trimesh
-    from mv4d.export.glb import write_animated_glb
+    from mv4d.export.glb import write_scene_glb
     m = trimesh.creation.icosphere(1, 0.1)
     seq = np.stack([m.vertices + [0, 0.01 * t, 0] for t in range(5)])
-    p = write_animated_glb(tmp_path / "a.glb", seq, np.asarray(m.faces), fps=10)
+    objs = [dict(name="a", verts=seq, faces=np.asarray(m.faces)),
+            dict(name="b", verts=seq + [0.5, 0, 0], faces=np.asarray(m.faces))]
+    p = write_scene_glb(tmp_path / "a.glb", objs, fps=10)
     g = pygltflib.GLTF2().load(str(p))
-    assert len(g.meshes[0].primitives[0].targets) == 5
+    assert len(g.meshes) == 2 and len(g.meshes[1].primitives[0].targets) == 5
+    assert [c.target.node for c in g.animations[0].channels] == [0, 1]
     assert g.animations[0].channels[0].target.path == "weights"

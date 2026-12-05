@@ -16,7 +16,7 @@ from ..cameras import Camera, rotation_y
 from ..io import Capture, read_rgb
 from ..sync import clip_frames
 from .board import PRESETS, BoardSpec, board_pose_to_camera, detect
-from .intrinsics import calibrate_full, focal_from_views
+from .intrinsics import calibrate_full
 
 
 def board_pose(spec: BoardSpec, images: list[np.ndarray], K: np.ndarray, dist: np.ndarray):
@@ -54,14 +54,11 @@ def align_first_camera_to_z(cams: list[Camera]) -> list[Camera]:
 
 
 def calibrate_capture(capture: Capture, board: str = "a4", align: bool = True,
-                      undistort: bool = True, same_model: bool = True) -> dict:
-    """Full M3 stage: intrinsics (lens clip or floor board) + extrinsics (floor board).
+                      undistort: bool = True) -> dict:
+    """Full M3 stage: intrinsics (lens clip) + extrinsics (floor board).
 
-    Reads  board/cam_XX.mp4 (or board/cam_XX/*.png) and optionally lens/cam_XX.mp4.
+    Reads  board/cam_XX.mp4 (or board/cam_XX/*.png) and lens/cam_XX.mp4 (or lens/cam_XX/*.png).
     Writes calib/cameras.json (+ cameras_ud.json and frames_ud/ when distortion is present).
-
-    same_model: the 4 phones are the same model. Without lens clips, the 4 floor views
-    then share ONE focal length, which is much better determined than 4 separate ones.
     """
     spec = PRESETS[board] if isinstance(board, str) else board
     cam_names = sorted({p.stem for p in capture.board_dir.glob("cam_*")})
@@ -70,24 +67,16 @@ def calibrate_capture(capture: Capture, board: str = "a4", align: bool = True,
     board_imgs = {n: [read_rgb(p) for p in clip_frames(capture.board_dir, n)] for n in cam_names}
     lens_imgs = {n: ([read_rgb(p) for p in clip_frames(capture.lens_dir, n, n=40, every_s=0.5)]
                      if capture.lens_dir.exists() else []) for n in cam_names}
-    shared = None
-    if same_model and not any(len(v) >= 5 for v in lens_imgs.values()):
-        h, w = board_imgs[cam_names[0]][0].shape[:2]
-        # one representative frame per camera = 4 views of the board from 4 directions
-        shared = focal_from_views(spec, [board_imgs[n][0] for n in cam_names], (w, h))
+    missing = [n for n in cam_names if len(lens_imgs[n]) < 5]
+    if missing:
+        raise FileNotFoundError(f"lens clip missing or too short for {missing}: record lens/cam_XX.mp4 "
+                                "(the board waved in front of each phone)")
 
     cams, report = [], {"board": spec.__dict__, "cameras": {}}
     for name in cam_names:
         h, w = board_imgs[name][0].shape[:2]
-        if len(lens_imgs[name]) >= 5:
-            K, dist, rms_k, n_views = calibrate_full(spec, lens_imgs[name], (w, h))
-            how = f"lens clip ({n_views} views)"
-        elif shared is not None:
-            K, dist, rms_k = shared
-            how = "floor board, focal length shared by all cameras (no distortion)"
-        else:
-            K, dist, rms_k = focal_from_views(spec, board_imgs[name], (w, h))
-            how = "floor board only (focal length, no distortion)"
+        K, dist, rms_k, n_views = calibrate_full(spec, lens_imgs[name], (w, h))
+        how = f"lens clip ({n_views} views)"
         board_imgs_cam = board_imgs[name]
         R_b, t_b, err, n = board_pose(spec, board_imgs_cam, K, dist)
         R, t = board_pose_to_camera(spec, R_b, t_b)

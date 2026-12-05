@@ -1,68 +1,75 @@
 """
-M5 stage: per-frame visual hull + (optional) fused depth points.
+M5 stage: for every frame, one visual hull per object (occlusion-aware), metric
+depth from Depth Anything 3, and the depth points of each object.
 
-Writes measure/hull_NNNNN.ply, measure/grid_NNNNN.npz, measure/points_NNNNN.ply.
-
-depth = "none" : points sampled on the hull surface (CPU fallback)
-        "gt"   : depth rendered from the ground-truth mesh (synthetic tests of this code path)
-        "da3"  : Depth Anything 3, aligned to metres with the floor and the hull (GPU)
+Writes, per object k, in measure/obj_kk/:
+    hull_NNNNN.ply     the object's visual hull mesh
+    grid_NNNNN.npz     its voxels (used by templates, fusion and tracking)
+    points_NNNNN.ply   its measured surface points (depth fusion)
+    normals_NNNNN.npy  their normals
 """
 from __future__ import annotations
+
+from typing import Callable
 
 import numpy as np
 
 from ..io import Capture, save_mesh, save_points
 from ..render_cpu import rasterize
-from . import depth as dep
+from .depth import align_to_scene, predict_depth_da3
 from .fuse import fuse_frame
-from .hull import auto_box, grid_to_mesh, visual_hull
+from .hull import VoxelGrid, auto_box, grid_to_mesh, object_hulls
+
+# depth_fn(images, cameras, frame index) -> one depth map per camera (any scale/shift)
+DepthFn = Callable[[list, list, int], list]
 
 
-def run_measure(capture: Capture, depth: str = "none", resolution: int = 128, tolerance: int = 0,
-                frames: list[int] | None = None) -> dict:
+def run_measure(capture: Capture, resolution: int = 128, frames: list[int] | None = None,
+                depth_fn: DepthFn | None = None) -> dict:
+    """depth_fn: the depth model (Depth Anything 3 by default). Tests pass ground truth here."""
+    if depth_fn is None:
+        depth_fn = lambda images, cams, frame: predict_depth_da3(images, cams)
     cams = capture.cameras()
     names = [c.name for c in cams]
+    ids = capture.object_ids()
     T = capture.num_frames()
     frames = frames if frames is not None else list(range(T))
     out = capture.measure_dir
-    out.mkdir(parents=True, exist_ok=True)
-    # one bounding box for the whole take (union of per-frame boxes on a few frames)
-    boxes = [auto_box(cams, [capture.read_mask(n, i) for n in names]) for i in frames[::max(1, len(frames) // 5)]]
+
+    # one box for the whole take: union of the boxes found on a few frames
+    sample = frames[::max(1, len(frames) // 5)]
+    boxes = [auto_box(cams, capture.read_masks(i)) for i in sample]
     box = (np.min([b[0] for b in boxes], 0), np.max([b[1] for b in boxes], 0))
-    report = {"depth": depth, "resolution": resolution, "box": [box[0].tolist(), box[1].tolist()], "frames": {}}
-    gt_v = np.load(capture.path("gt", "verts.npy")) if depth == "gt" else None
-    gt_f = np.load(capture.path("gt", "faces.npy")) if depth == "gt" else None
+    report = {"resolution": resolution, "box": [box[0].tolist(), box[1].tolist()], "objects": ids, "frames": {}}
 
     for i in frames:
-        masks = [capture.read_mask(n, i) for n in names]
-        g = visual_hull(cams, masks, resolution, tolerance, box)
-        v, f = grid_to_mesh(g)
-        save_mesh(out / f"hull_{i:05d}.ply", v, f)
-        g.save(out / f"grid_{i:05d}.npz")
-        if depth == "none":
-            pts = v[::max(1, len(v) // 20000)]
-            normals = None
-        else:
-            if depth == "gt":
-                depths = [rasterize(c, gt_v[i], gt_f).depth for c in cams]
-            elif depth == "da3":
-                imgs = [capture.read_frame(n, i) for n in names]
-                preds = dep.predict_depth_da3(imgs, cams)
-                depths = []
-                for c, p, m in zip(cams, preds, masks):
-                    ref_floor = dep.floor_depth(c)
-                    ref_hull = rasterize(c, v, f).depth
-                    ref = np.where(m, ref_hull, ref_floor)
-                    w = np.where(m, 0.2, 1.0) * np.isfinite(ref)
-                    a, b = dep.align_depth(p, ref, w, shift=True)
-                    depths.append(a * p + b)
-            else:
-                raise ValueError(depth)
-            pts, normals = fuse_frame(cams, depths, masks, g)
-        save_points(out / f"points_{i:05d}.ply", pts)
-        if normals is not None:
-            np.save(out / f"normals_{i:05d}.npy", normals.astype(np.float32))
-        report["frames"][i] = dict(voxels=int(g.occ.sum()), volume_l=float(g.occ.sum() * g.voxel ** 3 * 1000),
-                                   hull_vertices=len(v), points=len(pts))
+        labels = [capture.read_labels(n, i) for n in names]
+        hulls = object_hulls(cams, labels, ids, resolution, box)
+
+        # union hull (all objects) -> reference depth for the metric alignment
+        union = VoxelGrid(np.any([g.occ for g in hulls.values()], axis=0), next(iter(hulls.values())).origin,
+                          next(iter(hulls.values())).voxel)
+        uv_, uf_ = grid_to_mesh(union)
+        preds = depth_fn([capture.read_frame(n, i) for n in names], cams, i)
+        depths, scales = [], []
+        for c, p, lab in zip(cams, preds, labels):
+            hull_depth = rasterize(c, uv_, uf_).depth
+            d, a, b = align_to_scene(np.asarray(p, float), c, lab > 0, hull_depth)
+            depths.append(d)
+            scales.append((a, b))
+
+        frame_rep = {"depth_scale_shift": scales}
+        for k, g in hulls.items():
+            d = Capture.obj_dir(out, k)
+            if g.occ.any():
+                v, f = grid_to_mesh(g)
+                save_mesh(d / f"hull_{i:05d}.ply", v, f)
+            g.save(d / f"grid_{i:05d}.npz")
+            pts, normals = fuse_frame(cams, depths, [lab == k for lab in labels], g)
+            save_points(d / f"points_{i:05d}.ply", pts)
+            np.save(d / f"normals_{i:05d}.npy", normals.astype(np.float32))
+            frame_rep[f"obj_{k:02d}"] = dict(voxels=int(g.occ.sum()),
+                                             volume_l=float(g.occ.sum() * g.voxel ** 3 * 1000), points=len(pts))
+        report["frames"][i] = frame_rep
     capture.write_report(out, report)
     return report

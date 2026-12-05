@@ -1,65 +1,81 @@
 """
-M4 stage: produce masks/cam_XX/frame_NNNNN.png for every camera and frame.
+M4 stage: label masks for every camera and frame, one id per object.
 
-Methods
--------
-background : empty-scene subtraction (CPU). Needs empty/ clips (or --bg-frames).
-sam3       : SAM 3.1 text prompt (GPU).
-sam2       : SAM 2 with click prompts from a JSON file (GPU):
-             {"cam_00": {"points": [[x, y], ...], "labels": [1, ...]}, ...}
-gt         : copy ground-truth masks (synthetic scenes only, for debugging later stages).
+1. SAM 3.1, once per camera and per text prompt -> instance masks with ids that
+   are stable over time within that camera  (masks_raw/cam_XX/frame_NNNNN.png).
+2. Matching across cameras (masks/associate.py) -> one global id per object.
+3. Cleaning (specks, holes, 3-frame label vote)  -> masks/cam_XX/frame_NNNNN.png.
+4. objects.json: one entry per object, with its prompt and the template to build
+   ("person" for the prompt "person", otherwise "ai"; edit it to "rigid" for objects
+   that do not bend).
 """
 from __future__ import annotations
 
-import json
-import shutil
+from typing import Callable
 
 import numpy as np
 
-from ..io import Capture, read_rgb, write_mask, write_rgb
-from ..sync import clip_frames
-from . import background as bgsub
-from .refine import clean, contact_sheet, mask_stats, temporal_median
+from ..io import Capture, read_rgb, write_labels, write_rgb
+from .associate import apply_mapping, associate
+from .refine import clean_labels, contact_sheet, label_stats
+
+# instance_fn(frame paths, prompt) -> [ {instance id: mask} per frame ]
+InstanceFn = Callable[[list, str], list]
 
 
-def run_masks(capture: Capture, method: str = "background", prompt: str = "person",
-              clicks: str | None = None, n_objects: int = 1, bg_frames: tuple[int, int] | None = None,
-              sam2_checkpoint: str = "", sam2_cfg: str = "") -> dict:
-    cams = capture.camera_names()
+def default_template(prompt: str) -> str:
+    return "person" if prompt.strip().lower() in ("person", "people", "man", "woman", "child") else "ai"
+
+
+def run_masks(capture: Capture, prompts: list[str], rest_frame: int = 0,
+              instance_fn: InstanceFn | None = None) -> dict:
+    """instance_fn: the segmentation model (SAM 3.1 by default). Tests pass ground truth here."""
+    if instance_fn is None:
+        from ..external.sam import sam3_instances
+        instance_fn = sam3_instances
+    cams = capture.cameras()
+    names = [c.name for c in cams]
     T = capture.num_frames()
-    report = {"method": method, "cameras": {}}
-    if method == "gt":
-        shutil.rmtree(capture.masks_dir, ignore_errors=True)
-        shutil.copytree(capture.path("gt", "masks"), capture.masks_dir)
-    for cam in cams:
+
+    # 1. instance masks per camera; ids made unique across prompts (prompt index * 1000 + SAM id)
+    raw_seq, prompt_of = {}, {}
+    for cam in names:
         paths = [capture.frame_path(cam, i) for i in range(T)]
-        if method == "gt":
-            masks = [capture.read_mask(cam, i) for i in range(T)]
-        elif method == "background":
-            if bg_frames:
-                bg_imgs = [read_rgb(paths[i]) for i in range(*bg_frames)]
-            else:
-                bg_imgs = [read_rgb(p) for p in clip_frames(capture.empty_dir, cam)]
-            if not bg_imgs:
-                raise FileNotFoundError(f"no empty-scene frames for {cam} (record empty/ or pass bg_frames)")
-            bg = bgsub.background_image(bg_imgs)
-            masks = [bgsub.foreground_mask(read_rgb(p), bg) for p in paths]
-        elif method == "sam3":
-            from ..external.sam import sam3_video
-            masks = sam3_video(paths, prompt)
-        elif method == "sam2":
-            from ..external.sam import sam2_video
-            c = json.loads(open(clicks).read())[cam]
-            masks = sam2_video(paths, c["points"], c["labels"], sam2_checkpoint, sam2_cfg)
-        else:
-            raise ValueError(method)
-        if method != "gt":
-            masks = temporal_median([clean(m, n_objects) for m in masks])
-            for i, m in enumerate(masks):
-                write_mask(capture.mask_path(cam, i), m)
-        report["cameras"][cam] = mask_stats(masks)
-        sheet = contact_sheet([read_rgb(p) for p in paths], masks, every=max(1, T // 18))
-        write_rgb(capture.masks_dir / f"contact_{cam}.jpg", sheet)
+        raw = [np.zeros(read_rgb(paths[0]).shape[:2], np.int32) for _ in range(T)]
+        for p_idx, prompt in enumerate(prompts):
+            for i, inst in enumerate(instance_fn(paths, prompt)):
+                for sid, m in inst.items():
+                    rid = p_idx * 1000 + int(sid) + 1
+                    raw[i][m & (raw[i] == 0)] = rid        # first prompt wins where masks overlap
+                    prompt_of[rid] = prompt
+        raw_seq[cam] = raw
+        for i, r in enumerate(raw):                          # keep the raw result for inspection
+            write_labels(capture.path("masks_raw", cam, f"frame_{i:05d}.png"), np.minimum(r % 1000, 254))
+
+    # 2. match objects across cameras, starting the search at the rest frame
+    candidates = [rest_frame] + [t for t in range(0, T, max(1, T // 30)) if t != rest_frame]
+    assoc = associate(cams, raw_seq, candidates)
+
+    # 3. global labels, cleaned per frame (SAM's video memory already keeps them stable over time)
+    report = {"prompts": prompts, "reference_frame": assoc["frame"], "n_objects": assoc["n_objects"],
+              "mapping": {c: {str(k): v for k, v in m.items()} for c, m in assoc["mapping"].items()}}
+    ids = list(range(1, assoc["n_objects"] + 1))
+    report["objects"] = {}
+    for cam in names:
+        seq = [clean_labels(apply_mapping(r, assoc["mapping"][cam])) for r in raw_seq[cam]]
+        for i, lab in enumerate(seq):
+            write_labels(capture.mask_path(cam, i), lab)
+        report["objects"][cam] = label_stats(seq, ids)
+        paths = [capture.frame_path(cam, i) for i in range(T)]
+        write_rgb(capture.masks_dir / f"contact_{cam}.jpg",
+                  contact_sheet([read_rgb(p) for p in paths], seq, every=max(1, T // 18)))
+
+    # 4. objects.json (prompt of each object = the prompt of its instance in camera 0)
+    inv0 = {g: r for r, g in assoc["mapping"][names[0]].items()}
+    objects = [{"id": k, "prompt": prompt_of[inv0[k]], "template": default_template(prompt_of[inv0[k]])}
+               for k in ids]
+    capture.save_objects(objects, rest_frame=rest_frame)
+    report["objects_json"] = objects
     capture.write_report(capture.masks_dir, report)
     return report
 

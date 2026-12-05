@@ -1,31 +1,25 @@
 """
-M7 - Energy terms minimised for every frame.
+M7 - Energy terms minimised for every frame, for ONE object among possibly several.
 
-E(t) = w_sil * E_sil + w_out * E_out + w_pts * E_pts + w_trk * E_trk + w_reg * E_reg + w_temp * E_temp
+E(t) = w_sil E_sil + w_out E_out + w_photo E_photo + w_pts E_pts + w_trk E_trk + w_reg E_reg + w_temp E_temp
 
-The two silhouette terms form a 2D Chamfer distance between the mask and the
-projected surface, in every camera:
+Occlusion handling comes from the label masks: in each camera we know which
+pixels show THIS object (its mask), which show ANOTHER object (an occluder that
+may hide part of this one), and which show the background.
 
-E_sil : COVERAGE - every pixel on the mask's outline should have a projected
-        surface point close to it (mean distance in pixels). Pulls the mesh out
-        to fill the mask.
-E_out : INSIDE - every projected surface point should fall inside the mask
-        (mean distance in pixels to the mask, 0 inside). Pulls the mesh in.
-
-Both are exact in pixels, unbiased, and keep giving a useful direction even when
-mesh and mask do not overlap at all. (An optional "splat" term compares a soft
-rendered silhouette with the mask; it is off by default because a soft
-silhouette is never exactly calibrated at the edges.)
-
-E_photo: PHOTOMETRIC - each surface sample point keeps the colour it had at the
-        rest frame; in every camera that sees it head-on, the image colour at its
-        projection should match. This is what tracks motion INSIDE the outline
-        (spinning, sliding), which silhouettes cannot see.
-E_pts : distance (mm) from measured 3D points (depth fusion, M5) to the mesh surface
-E_pts : distance from measured 3D points (depth fusion, M5) to the mesh surface
-E_trk : reprojection error of 3D tracks attached to the mesh (CoTracker3, optional)
-E_reg : motion-model regulariser (ARAP for the deformation graph)
-E_temp: acceleration of the parameters (smooth motion over time)
+E_sil  : COVERAGE - every pixel of this object's outline should have a projected
+         surface point near it (mean distance, pixels). Only outline pixels that
+         touch the BACKGROUND are used: where the outline touches another object,
+         this object may simply continue behind it.
+E_out  : INSIDE - projected surface points should fall on this object's mask OR on
+         an occluder (it may be hidden there): mean distance to that region, 0 inside.
+E_photo: PHOTOMETRIC - each surface point keeps its rest-frame colour; in cameras
+         where the point faces the camera AND its pixel shows this object (so it is
+         not hidden), the image colour must match. Sees motion inside the outline.
+E_pts  : distance (mm) from this object's measured depth points to its surface.
+E_trk  : reprojection error (pixels) of CoTracker3 tracks attached to vertices.
+E_reg  : motion-model regulariser (ARAP for the deformation graph, pose prior for SMPL-X).
+E_temp : acceleration of the parameters (smooth motion over time).
 """
 from __future__ import annotations
 
@@ -37,127 +31,126 @@ import torch
 import torch.nn.functional as F
 from scipy import ndimage
 
-from .render import TorchCamera, blur, gaussian_kernel, soft_silhouette
+from .render import TorchCamera
 
 
 @dataclass
 class Weights:
-    sil: float = 1.0      # coverage of the mask outline (pixels)
-    out: float = 1.0      # projected points inside the mask (pixels)
-    splat: float = 0.0    # optional soft-silhouette term
+    sil: float = 1.0      # coverage of the visible outline (pixels)
+    out: float = 1.0      # projected points on the object or behind an occluder (pixels)
     photo: float = 1.0    # colour consistency with the rest frame
     pts: float = 0.2      # measured depth points on the surface (mm)
-    trk: float = 0.5      # 2D tracks (pixels)
+    trk: float = 0.5      # CoTracker3 tracks (pixels)
     reg: float = 10.0     # ARAP (dimensionless)
     temp: float = 0.05    # smooth motion (scaled internally x1000; strong values fight the image terms)
 
 
 class FrameTargets:
-    """Masks of one frame at one resolution level, as tensors (+ distance maps)."""
+    """What the cameras show of object `obj` in one frame, at one resolution level."""
 
-    def __init__(self, masks: list[np.ndarray], tcams: list[TorchCamera], device="cpu", sigma_px: float = 1.0,
+    def __init__(self, labels: list[np.ndarray], obj: int, tcams: list[TorchCamera], device="cpu",
                  images: list[np.ndarray] | None = None):
-        self.masks, self.dist, self.crops, self.outline, self.images = [], [], [], [], []
-        k = gaussian_kernel(sigma_px).to(device)
-        for i, (m, c) in enumerate(zip(masks, tcams)):
+        self.dist, self.outline, self.images, self.labels = [], [], [], []
+        for i, (lab, c) in enumerate(zip(labels, tcams)):
+            small = cv2.resize(lab, (c.width, c.height), interpolation=cv2.INTER_NEAREST)
+            self.labels.append(torch.tensor(small.astype(np.int64), device=device))
+            mine = small == obj
+            occluder = (small > 0) & ~mine
             if images is not None:
-                small = cv2.resize(images[i], (c.width, c.height), interpolation=cv2.INTER_AREA).astype(np.float32) / 255
-                small = cv2.GaussianBlur(small, (0, 0), 1.0)          # smoother colour -> wider gradient basin
-                self.images.append(torch.tensor(small, device=device).permute(2, 0, 1).contiguous())
-            small = cv2.resize(m.astype(np.float32), (c.width, c.height), interpolation=cv2.INTER_AREA)
-            # window around the mask (+50 % margin): the silhouette loss is computed only there
-            ys, xs = np.nonzero(small > 0.5)
-            if len(xs):
-                pad_x = int(0.5 * (xs.max() - xs.min()) + 8)
-                pad_y = int(0.5 * (ys.max() - ys.min()) + 8)
-                x0, x1 = max(0, xs.min() - pad_x), min(c.width, xs.max() + pad_x + 1)
-                y0, y1 = max(0, ys.min() - pad_y), min(c.height, ys.max() + pad_y + 1)
-            else:
-                x0, y0, x1, y1 = 0, 0, c.width, c.height
-            self.crops.append((int(x0), int(y0), int(x1 - x0), int(y1 - y0)))
-            self.masks.append(blur(torch.tensor(small[y0:y1, x0:x1].copy(), device=device), k))
-            # distance (pixels) to the nearest mask pixel; 0 inside the mask
-            d = ndimage.distance_transform_edt(small < 0.5).astype(np.float32)
+                im = cv2.resize(images[i], (c.width, c.height), interpolation=cv2.INTER_AREA).astype(np.float32) / 255
+                im = cv2.GaussianBlur(im, (0, 0), 1.0)                 # smoother colour -> wider gradient basin
+                self.images.append(torch.tensor(im, device=device).permute(2, 0, 1).contiguous())
+            # E_out: distance (pixels) to "this object or something that may hide it"
+            d = ndimage.distance_transform_edt(~(mine | occluder)).astype(np.float32)
             self.dist.append(torch.tensor(d, device=device))
-            # outline pixels of the mask (mask minus its erosion)
-            mb = small > 0.5
-            edge = mb & ~ndimage.binary_erosion(mb)
-            yx = np.argwhere(edge)[:, ::-1].astype(np.float32)
+            # E_sil: outline pixels of this object that touch the background (true silhouette edges)
+            edge = mine & ~ndimage.binary_erosion(mine)
+            touches_bg = ndimage.binary_dilation(small == 0, iterations=1)
+            yx = np.argwhere(edge & touches_bg)[:, ::-1].astype(np.float32)
             self.outline.append(torch.tensor(yx, device=device))
 
 
+def _grid(uv: torch.Tensor, c: TorchCamera) -> torch.Tensor:
+    """Pixels -> grid_sample coordinates in [-1, 1]."""
+    return torch.stack([uv[:, 0] / (c.width - 1) * 2 - 1, uv[:, 1] / (c.height - 1) * 2 - 1], -1)
+
+
 def e_sil(points, tcams, targets: FrameTargets, max_points: int = 6000):
-    """Coverage: mean distance (pixels) from each mask-outline pixel to the nearest projected point."""
+    """Coverage: mean distance (pixels) from each visible outline pixel to the nearest projected point."""
     pts = points[:max_points]                      # sample points are random: the first n are a random subset
-    total = 0.0
+    total, cnt = 0.0, 0
     for c, outline in zip(tcams, targets.outline):
         if len(outline) == 0:
             continue
         uv, _ = c.project(pts)
-        d = torch.cdist(outline, uv).min(1).values
-        total = total + d.mean()
-    return total / len(tcams)
-
-
-def e_splat(points, tcams, targets: FrameTargets, spacing_m: float):
-    """Optional: squared difference between a soft rendered silhouette and the blurred mask."""
-    total = 0.0
-    for c, m, crop in zip(tcams, targets.masks, targets.crops):
-        S = soft_silhouette(points, c, spacing_m, crop=crop)
-        total = total + ((S - m) ** 2).sum() / (m.sum() + 1.0)
-    return total / len(tcams)
+        total = total + torch.cdist(outline, uv).min(1).values.mean()
+        cnt += 1
+    return total / max(cnt, 1)
 
 
 def e_out(points, tcams, targets: FrameTargets):
+    """Inside: mean distance (pixels, via the distance transform) to this object's mask or an occluder."""
     total = 0.0
     for c, d in zip(tcams, targets.dist):
         uv, _ = c.project(points)
-        # grid_sample wants coordinates in [-1, 1]
-        g = torch.stack([uv[:, 0] / (c.width - 1) * 2 - 1, uv[:, 1] / (c.height - 1) * 2 - 1], -1)
-        val = F.grid_sample(d[None, None], g[None, None], align_corners=True, padding_mode="border")
+        val = F.grid_sample(d[None, None], _grid(uv, c)[None, None], align_corners=True, padding_mode="border")
         total = total + val.mean()
     return total / len(tcams)
 
 
 def sample_image(img: torch.Tensor, uv: torch.Tensor, cam: TorchCamera) -> torch.Tensor:
     """Bilinear colours (n, 3) of a (3, H, W) image at pixels uv (n, 2); differentiable in uv."""
-    g = torch.stack([uv[:, 0] / (cam.width - 1) * 2 - 1, uv[:, 1] / (cam.height - 1) * 2 - 1], -1)
-    return F.grid_sample(img[None], g[None, None], align_corners=True, padding_mode="border")[0, :, 0].T
+    return F.grid_sample(img[None], _grid(uv, cam)[None, None], align_corners=True, padding_mode="border")[0, :, 0].T
 
 
-def e_photo(points, normals, ref_colors, ref_valid, tcams, targets: FrameTargets, min_cos: float = 0.3):
-    """Colour of each point now vs its rest-frame colour, over cameras that see it head-on."""
+def label_at(labels: torch.Tensor, uv: torch.Tensor) -> torch.Tensor:
+    """Label of the pixel each point projects to (nearest pixel; -1 outside the image)."""
+    H, W = labels.shape
+    u, v = uv[:, 0].round().long(), uv[:, 1].round().long()
+    ok = (u >= 0) & (u < W) & (v >= 0) & (v < H)
+    out = torch.full((len(uv),), -1, dtype=torch.long, device=uv.device)
+    out[ok] = labels[v[ok], u[ok]]
+    return out
+
+
+def e_photo(points, normals, ref_colors, ref_valid, tcams, targets: FrameTargets, obj: int, min_cos: float = 0.3):
+    """Colour now vs rest-frame colour, for points that face the camera and are not hidden."""
     if not targets.images:
         return torch.zeros((), device=points.device)
     total, cnt = 0.0, 0
-    for c, img in zip(tcams, targets.images):
+    for c, img, lab in zip(tcams, targets.images, targets.labels):
         centre = -(c.R.T @ c.t)
         view = centre - points
         view = view / view.norm(dim=-1, keepdim=True)
         facing = ((normals * view).sum(-1) > min_cos) & ref_valid
-        if facing.sum() < 10:
+        uv_all, _ = c.project(points.detach())
+        visible = facing & (label_at(lab, uv_all) == obj)      # its pixel shows THIS object: not occluded
+        if visible.sum() < 10:
             continue
-        uv, _ = c.project(points[facing])
+        uv, _ = c.project(points[visible])
         col = sample_image(img, uv, c)
         # Huber / delta ~ |error| / delta for big errors: a colour error of 0.05 costs about 1,
         # the same order as one pixel of silhouette error
-        total = total + F.huber_loss(col, ref_colors[facing], delta=0.05) / 0.05
+        total = total + F.huber_loss(col, ref_colors[visible], delta=0.05) / 0.05
         cnt += 1
     return total / max(cnt, 1)
 
 
-def e_pts(measured: torch.Tensor | None, surface: torch.Tensor, max_pts: int = 3000):
-    """One-sided Chamfer: every measured point should lie on the surface (robust Huber)."""
+def e_pts(measured: torch.Tensor | None, surface: torch.Tensor, max_pts: int = 1500, max_surface: int = 6000):
+    """One-sided Chamfer: every measured point should lie on the surface (robust Huber, mm).
+    Random subsets of both sides keep it cheap (a new subset every iteration)."""
     if measured is None or len(measured) == 0:
         return torch.zeros((), device=surface.device)
     if len(measured) > max_pts:
         measured = measured[torch.randperm(len(measured), device=measured.device)[:max_pts]]
+    if len(surface) > max_surface:
+        surface = surface[torch.randperm(len(surface), device=surface.device)[:max_surface]]
     d = torch.cdist(measured, surface).min(1).values * 1000.0         # millimetres
     return F.huber_loss(d, torch.zeros_like(d), delta=10.0)
 
 
 def e_trk(verts, tracks, tcams):
-    """tracks: dict with 'vid' (n,) vertex ids, 'bary' unused here, 'uv' (n_cams, n, 2) and 'vis' (n_cams, n)."""
+    """tracks: 'vid' (n,) vertex ids, 'uv' (n_cams, n, 2) and 'vis' (n_cams, n) for this frame."""
     if tracks is None:
         return torch.zeros((), device=verts.device)
     X = verts[tracks["vid"]]

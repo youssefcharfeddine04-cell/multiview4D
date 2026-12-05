@@ -1,8 +1,16 @@
 """
-Reading and writing the capture folder (layout in PLAN.md, section 3.1).
+Reading and writing the capture folder (layout in README.md).
 
 Every stage receives a `Capture` object and reads/writes files through it, so
 folder names are defined in exactly one place.
+
+Masks are LABEL images: one 8-bit PNG per camera and frame where every pixel
+holds the id of the object it shows.
+    0        background
+    1..254   object id (the same id in every camera and every frame)
+    255      foreground that was not assigned to any object
+The list of objects (id, SAM prompt, template type) is objects.json in the
+capture folder. Per-object results live in obj_XX/ sub-folders of each stage.
 """
 from __future__ import annotations
 
@@ -89,15 +97,42 @@ class Capture:
         """RGB uint8 image (H, W, 3)."""
         return read_rgb(self.frame_path(cam, i))
 
-    def read_mask(self, cam: str, i: int) -> np.ndarray:
-        """Boolean mask (H, W), True = object."""
-        m = cv2.imread(str(self.mask_path(cam, i)), cv2.IMREAD_GRAYSCALE)
+    def read_labels(self, cam: str, i: int) -> np.ndarray:
+        """Label image (H, W) uint8: 0 background, k object k, 255 unassigned foreground."""
+        m = cv2.imread(str(self.mask_path(cam, i)), cv2.IMREAD_UNCHANGED)
         if m is None:
             raise FileNotFoundError(self.mask_path(cam, i))
-        return m > 127
+        return m
 
-    def read_masks(self, i: int) -> list[np.ndarray]:
-        return [self.read_mask(c, i) for c in self.camera_names()]
+    def read_mask(self, cam: str, i: int, obj: int | None = None) -> np.ndarray:
+        """Boolean mask: object `obj`, or any foreground when obj is None."""
+        lab = self.read_labels(cam, i)
+        return lab > 0 if obj is None else lab == obj
+
+    def read_masks(self, i: int, obj: int | None = None) -> list[np.ndarray]:
+        return [self.read_mask(c, i, obj) for c in self.camera_names()]
+
+    # ----------------------------------------------------------- objects
+    @property
+    def objects_path(self) -> Path:
+        return self.root / "objects.json"
+
+    def objects(self) -> list[dict]:
+        """[{"id": 1, "prompt": "person", "template": "person"}, ...] from objects.json."""
+        if not self.objects_path.exists():
+            raise FileNotFoundError(f"{self.objects_path} missing: run the masks stage first")
+        return json.loads(self.objects_path.read_text())["objects"]
+
+    def object_ids(self) -> list[int]:
+        return [o["id"] for o in self.objects()]
+
+    def save_objects(self, objects: list[dict], **extra) -> None:
+        self.objects_path.write_text(json.dumps({"objects": objects, **extra}, indent=2, default=_json_default))
+
+    @staticmethod
+    def obj_dir(stage_dir: Path, obj: int) -> Path:
+        """Per-object sub-folder of a stage, e.g. measure/obj_01."""
+        return Path(stage_dir) / f"obj_{obj:02d}"
 
     # ----------------------------------------------------------- reports
     def write_report(self, stage_dir: Path, data: dict) -> None:
@@ -123,10 +158,11 @@ def write_rgb(path: Path, img: np.ndarray) -> None:
     cv2.imwrite(str(path), cv2.cvtColor(np.ascontiguousarray(img), cv2.COLOR_RGB2BGR))
 
 
-def write_mask(path: Path, mask: np.ndarray) -> None:
+def write_labels(path: Path, labels: np.ndarray) -> None:
+    """Save a label image (uint8 PNG, lossless)."""
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
-    cv2.imwrite(str(path), (mask > 0).astype(np.uint8) * 255)
+    cv2.imwrite(str(path), labels.astype(np.uint8))
 
 
 # ---------------------------------------------------------------- mesh helpers

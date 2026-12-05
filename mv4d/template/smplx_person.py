@@ -11,8 +11,9 @@ Steps
 -----
 1. Export the cameras for EasyMocap:   mv4d.calib.export.write_easymocap
 2. Run EasyMocap's multi-view SMPL-X fitting on the synced frames (see its README:
-   2D keypoints per view, then the "mv1p" fitting). It writes one JSON of SMPL-X
-   parameters per frame.
+   2D keypoints per view, then the "mv1p" fitting), once per person. It writes one
+   JSON of SMPL-X parameters per frame; set this person's "easymocap" in
+   objects.json to that output folder.
 3. This adapter loads the rest-frame parameters, builds the body mesh with the
    `smplx` package (needs the SMPL-X model files, research licence, from
    smpl-x.is.tue.mpg.de), and adds per-vertex offsets for clothes and hair,
@@ -75,7 +76,7 @@ class SMPLXPersonAdapter(TemplateAdapter):
     def __init__(self, easymocap_dir: str, model_dir: str = "models", offset_iters: int = 200):
         self.easymocap_dir, self.model_dir, self.offset_iters = Path(easymocap_dir), model_dir, offset_iters
 
-    def build(self, capture: Capture, rest_frame: int) -> Template:
+    def build(self, capture: Capture, obj: int, rest_frame: int) -> Template:
         import smplx
         files = sorted(self.easymocap_dir.glob("*.json"))
         params = load_easymocap_params(files[rest_frame])
@@ -86,8 +87,8 @@ class SMPLXPersonAdapter(TemplateAdapter):
                         body_pose=to_t("poses", 63)[:, :63])
         v = out.vertices[0].numpy()
         f = model.faces.astype(np.int64)
-        offsets = fit_offsets(v, f, *load_rest_hull_mesh(capture, rest_frame), iters=self.offset_iters)
-        return Template(v + offsets, f, motion="smplx", rest_frame=rest_frame, adapter=self.name,
+        offsets = fit_offsets(v, f, *load_rest_hull_mesh(capture, obj, rest_frame), iters=self.offset_iters)
+        return Template(v + offsets, f, motion="smplx", obj=obj, rest_frame=rest_frame, adapter=self.name,
                         data={"betas": params.get("shapes", np.zeros((1, 10))), "offsets": offsets})
 
 

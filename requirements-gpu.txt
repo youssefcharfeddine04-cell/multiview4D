@@ -1,10 +1,7 @@
-# Optional GPU tools (install on the GPU machine / Colab, ideally in separate environments).
-# Check each README for the current install command.
-# SAM 3 / 3.1 masks    : https://github.com/facebookresearch/sam3      (gated weights: facebook/sam3.1)
-# SAM 2 masks          : https://github.com/facebookresearch/sam2
-# Depth Anything 3     : pip install depth-anything-3                  (BASE/SMALL Apache 2.0, LARGE/GIANT CC BY-NC)
-# CoTracker3 tracks    : torch.hub facebookresearch/co-tracker
-# gsplat Gaussians     : pip install gsplat
-# TRELLIS / Hunyuan3D-2: image-to-3D templates (own environments)
-# EasyMocap + smplx    : people (SMPL-X model files, research licence)
-# lpips                : pip install lpips  (LPIPS metric)
+# GPU models of the pipeline. Install each as its README says (some need their own environment).
+# masks      SAM 3 / 3.1          https://github.com/facebookresearch/sam3      (gated weights: facebook/sam3.1)
+# measure    Depth Anything 3     pip install depth-anything-3                  (BASE/SMALL Apache 2.0, LARGE/GIANT CC BY-NC)
+# tracks2d   CoTracker3           torch.hub facebookresearch/co-tracker         (downloaded on first use)
+# template   TRELLIS / Hunyuan3D-2  image-to-3D, for "ai" templates (own environments)
+# template   EasyMocap + smplx    people (SMPL-X model files, research licence)
+# appearance gsplat               pip install gsplat                            (optional mesh-bound Gaussians)

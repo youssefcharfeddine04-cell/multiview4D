@@ -1,5 +1,9 @@
 """
-M7 - The 4D tracker: moves the template so that it matches every frame.
+M7 - The 4D tracker: moves ONE object's template so that it matches every frame.
+
+Each object is tracked on its own; the other objects only matter through the
+label masks: pixels they cover are treated as "this object may be hidden here"
+(see track/energy.py), so occlusions do not pull the mesh in the wrong direction.
 
 For each frame, starting from the rest frame and going forwards (then backwards):
 
@@ -8,12 +12,13 @@ For each frame, starting from the rest frame and going forwards (then backwards)
 2. Coarse to fine: optimise at 1/4 image size, then 1/2 (masks resized).
 3. Adam on the energy of track/energy.py; stop early when it stops improving.
 4. Check: render the mesh exactly (CPU rasterizer) and compute the silhouette
-   IoU in every camera. If one camera is below `iou_fail`, re-initialise the
-   frame with a rigid ICP onto that frame's visual hull and optimise again.
+   IoU in every camera, ignoring pixels covered by other objects. If one camera
+   is below `iou_fail`, re-initialise the frame with a rigid ICP onto the
+   object's visual hull for that frame and optimise again.
 5. After all frames: "global" sweeps that re-optimise each frame with its
    neighbours on both sides, which removes remaining jitter.
 
-Output (track/): verts.npy (T, V, 3), faces.npy, params.npz, report.json
+Output (track/obj_kk/): verts.npy (T, V, 3), faces.npy, params.npz, report.json
 """
 from __future__ import annotations
 
@@ -28,7 +33,7 @@ from ..geometry import icp, matrix_to_axis_angle, axis_angle_to_matrix as aa2m
 from ..io import Capture, load_mesh, load_points
 from ..render_cpu import rasterize
 from ..template.base import Template
-from .energy import FrameTargets, Weights, e_out, e_photo, e_pts, e_sil, e_splat, e_temp, e_trk, sample_image
+from .energy import FrameTargets, Weights, e_out, e_photo, e_pts, e_sil, e_temp, e_trk, label_at, sample_image
 from .motion import make_motion
 from .render import TorchCamera, sample_surface, surface_points
 
@@ -44,7 +49,7 @@ class TrackConfig:
     iou_fail: float = 0.85                # re-initialise a frame below this IoU
     global_sweeps: int = 1
     global_iters: int = 25
-    use_points: bool = True               # use fused depth points (if measured with depth)
+    use_points: bool = True               # use the object's fused depth points (E_pts)
     weights: Weights = field(default_factory=Weights)
     lr: dict = field(default_factory=lambda: {"rot": 0.01, "trans": 0.004, "rot6d": 0.01,
                                               "g_rot": 0.01, "g_trans": 0.004})
@@ -56,6 +61,7 @@ class Tracker:
     def __init__(self, capture: Capture, template: Template, cfg: TrackConfig | None = None,
                  cam_subset: list[int] | None = None):
         self.cap, self.tpl = capture, template
+        self.obj = template.obj
         self.cfg = cfg or TrackConfig()
         dev = self.cfg.device
         cams = capture.cameras()
@@ -76,8 +82,8 @@ class Tracker:
         self.bary = torch.tensor(bary, dtype=torch.float32, device=dev)
         self.spacing = float(np.sqrt(area / n))
         self.tcams = {s: [TorchCamera(c, s, dev) for c in self.cams] for s in self.cfg.levels}
-        mrep = capture.read_report(capture.measure_dir)
-        self.has_depth_points = mrep.get("depth", "none") != "none" and self.cfg.use_points
+        self.measure_dir = Capture.obj_dir(capture.measure_dir, self.obj)
+        self.has_depth_points = self.cfg.use_points and any(self.measure_dir.glob("points_*.ply"))
         self.tracks = self._load_tracks()
         self._targets: dict = {}
         if self.cfg.weights.photo > 0:
@@ -92,8 +98,8 @@ class Tracker:
         return int(np.clip(area / (0.7 * pix_m) ** 2, 4000, 60000))
 
     # ------------------------------------------------------------- data
-    def masks(self, t: int) -> list[np.ndarray]:
-        return [self.cap.read_mask(c.name, t) for c in self.cams]
+    def labels(self, t: int) -> list[np.ndarray]:
+        return [self.cap.read_labels(c.name, t) for c in self.cams]
 
     def targets(self, t: int, s: float) -> FrameTargets:
         key = (t, s)
@@ -101,7 +107,7 @@ class Tracker:
             if len(self._targets) > 40:
                 self._targets.clear()
             imgs = [self.cap.read_frame(c.name, t) for c in self.cams] if self.cfg.weights.photo > 0 else None
-            self._targets[key] = FrameTargets(self.masks(t), self.tcams[s], self.cfg.device, images=imgs)
+            self._targets[key] = FrameTargets(self.labels(t), self.obj, self.tcams[s], self.cfg.device, images=imgs)
         return self._targets[key]
 
     def _init_reference_colours(self):
@@ -119,9 +125,11 @@ class Tracker:
             u = uv[:, 0].round().long().clamp(0, tc.width - 1)
             v = uv[:, 1].round().long().clamp(0, tc.height - 1)
             visible = (torch.tensor(depth, device=pts.device)[v, u] - z).abs() < 0.01
+            tg = self.targets(r, s)
+            visible &= label_at(tg.labels[k], uv) == self.obj          # not hidden by another object
             view = -(tc.R.T @ tc.t) - pts
             cos = (nrm * view / view.norm(dim=-1, keepdim=True)).sum(-1) * visible
-            img = self.targets(r, s).images[k]
+            img = tg.images[k]
             better = cos > best
             col[better] = sample_image(img, uv[better], tc)
             best = torch.maximum(best, cos)
@@ -135,13 +143,13 @@ class Tracker:
     def measured(self, t: int):
         if not self.has_depth_points:
             return None
-        p = self.cap.measure_dir / f"points_{t:05d}.ply"
+        p = self.measure_dir / f"points_{t:05d}.ply"
         if not p.exists():
             return None
         return torch.tensor(load_points(p), dtype=torch.float32, device=self.cfg.device)
 
     def _load_tracks(self):
-        p = self.cap.track_dir / "tracks2d.npz"
+        p = Capture.obj_dir(self.cap.track_dir, self.obj) / "tracks2d.npz"
         if not p.exists():
             return None
         d = np.load(p)
@@ -162,11 +170,9 @@ class Tracker:
         pts = surface_points(verts, self.faces, self.fid, self.bary)
         tg = self.targets(t, s)
         E = w.sil * e_sil(pts, self.tcams[s], tg) + w.out * e_out(pts, self.tcams[s], tg)
-        if w.splat > 0:
-            E = E + w.splat * e_splat(pts, self.tcams[s], tg, self.spacing)
         if w.photo > 0:
             nrm = self.face_normals(verts.detach())[self.fid]
-            E = E + w.photo * e_photo(pts, nrm, self.ref_colors, self.ref_valid, self.tcams[s], tg)
+            E = E + w.photo * e_photo(pts, nrm, self.ref_colors, self.ref_valid, self.tcams[s], tg, self.obj)
         if self.has_depth_points:
             E = E + w.pts * e_pts(self.measured(t), pts)
         if self.tracks is not None:
@@ -204,21 +210,24 @@ class Tracker:
             return self.motion.verts(p).cpu().numpy()
 
     def iou(self, verts: np.ndarray, t: int, scale: float | None = None) -> list[float]:
-        """Exact silhouette IoU per camera (CPU rasterizer)."""
+        """Silhouette IoU per camera (CPU rasterizer), ignoring pixels covered by other objects
+        (where this object may be hidden, a mismatch is not an error)."""
         import cv2
         s = scale or self.cfg.levels[-1]
         out = []
-        for c, m in zip(self.cams, self.masks(t)):
+        for c, lab in zip(self.cams, self.labels(t)):
             cs = c.scaled(s)
             r = rasterize(cs, verts, self.faces_np).mask
-            mm = cv2.resize(m.astype(np.uint8), (cs.width, cs.height), interpolation=cv2.INTER_NEAREST) > 0
-            u = (r | mm).sum()
+            small = cv2.resize(lab, (cs.width, cs.height), interpolation=cv2.INTER_NEAREST)
+            mm = small == self.obj
+            other = (small > 0) & ~mm
+            u = ((r | mm) & ~other).sum()
             out.append(float((r & mm).sum() / u) if u else 1.0)
         return out
 
     def reinit(self, p: dict, t: int) -> dict:
         """Rigidly snap the current mesh onto this frame's visual hull (ICP), as a new start."""
-        hull = self.cap.measure_dir / f"hull_{t:05d}.ply"
+        hull = self.measure_dir / f"hull_{t:05d}.ply"
         if not hull.exists():
             return p
         hv, _ = load_mesh(hull)
@@ -281,14 +290,15 @@ class Tracker:
         verts = np.stack([self.verts_np(params[t]) for t in range(self.T)]).astype(np.float32)
         all_iou = np.array([report["frames"][t].get("iou_final", report["frames"][t]["iou"]) for t in range(self.T)])
         report.update(mean_iou=float(all_iou.mean()), min_iou=float(all_iou.min()),
-                      seconds=time.time() - t0, motion=self.tpl.motion, adapter=self.tpl.adapter,
+                      seconds=time.time() - t0, motion=self.tpl.motion, adapter=self.tpl.adapter, obj=self.obj,
                       cameras=[c.name for c in self.cams])
         self.params = params
         return {"verts": verts, "faces": self.faces_np, "params": params, "report": report}
 
 
 def save_result(capture: Capture, res: dict, folder=None) -> None:
-    out = folder or capture.track_dir
+    """Write one object's tracking result to track/obj_kk/ (or `folder`)."""
+    out = folder or Capture.obj_dir(capture.track_dir, res["report"]["obj"])
     out.mkdir(parents=True, exist_ok=True)
     np.save(out / "verts.npy", res["verts"])
     np.save(out / "faces.npy", res["faces"])

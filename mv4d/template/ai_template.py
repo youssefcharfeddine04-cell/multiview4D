@@ -5,12 +5,13 @@ Image-to-3D models (TRELLIS from Microsoft, Hunyuan3D-2 from Tencent) turn one
 or a few photos of an object into a complete, detailed mesh, including the
 parts no camera sees. They run on a GPU; this module
 
-1. prepares the input: masked crops of the rest frame from every camera
-   (`prepare_inputs`, CPU) for you to feed to TRELLIS / Hunyuan3D-2 (GPU), and
-2. aligns the generated mesh (`--mesh path/to/generated.glb`) to the rest frame:
-   its size, orientation and position are unknown, so we search for the
-   similarity transform whose silhouettes best match the 4 masks (IoU), then
-   refine it with ICP on the visual hull.
+1. prepares the input: crops of the object at the rest frame from every camera,
+   on white (`prepare_inputs`), for TRELLIS / Hunyuan3D-2 (GPU), and
+2. aligns the generated mesh (its path is the object's "mesh" in objects.json)
+   to the rest frame: its size, orientation and position are unknown, so we
+   search for the similarity transform whose silhouettes best match the object's
+   masks (IoU, ignoring pixels covered by other objects), then refine it with
+   ICP on the object's visual hull.
 
 The generated shape is a guess for hidden parts: say so in the report.
 """
@@ -27,12 +28,15 @@ from ..render_cpu import rasterize
 from .base import Template, TemplateAdapter, load_rest_hull_mesh, taubin_smooth
 
 
-def prepare_inputs(capture: Capture, rest_frame: int, out_dir: Path | None = None, size: int = 518) -> list[Path]:
+def prepare_inputs(capture: Capture, obj: int, rest_frame: int, out_dir: Path | None = None,
+                   size: int = 518) -> list[Path]:
     """Square crops of the object on white, one per camera (input for image-to-3D models)."""
-    out_dir = Path(out_dir or capture.template_dir / "ai_inputs")
+    out_dir = Path(out_dir or Capture.obj_dir(capture.template_dir, obj) / "ai_inputs")
     paths = []
     for cam in capture.camera_names():
-        img, m = capture.read_frame(cam, rest_frame), capture.read_mask(cam, rest_frame)
+        img, m = capture.read_frame(cam, rest_frame), capture.read_mask(cam, rest_frame, obj)
+        if not m.any():
+            continue
         ys, xs = np.nonzero(m)
         cx, cy, half = (xs.min() + xs.max()) / 2, (ys.min() + ys.max()) / 2, 0.6 * max(np.ptp(xs), np.ptp(ys))
         x0, y0 = int(cx - half), int(cy - half)
@@ -67,22 +71,24 @@ def _rotations(n_yaw: int = 12) -> list[np.ndarray]:
     return out
 
 
-def silhouette_iou(cams, masks, verts, faces, scale: float = 0.25) -> float:
+def silhouette_iou(cams, labels, obj, verts, faces, scale: float = 0.25) -> float:
+    """Mean IoU between the mesh's silhouette and the object's masks, ignoring other objects' pixels."""
     ious = []
-    for c, m in zip(cams, masks):
+    for c, lab in zip(cams, labels):
         cs = c.scaled(scale)
         r = rasterize(cs, verts, faces).mask
-        mm = cv2.resize(m.astype(np.uint8), (cs.width, cs.height), interpolation=cv2.INTER_NEAREST) > 0
-        u = (r | mm).sum()
+        small = cv2.resize(lab, (cs.width, cs.height), interpolation=cv2.INTER_NEAREST)
+        mm, other = small == obj, (small > 0) & (small != obj)
+        u = ((r | mm) & ~other).sum()
         ious.append((r & mm).sum() / u if u else 0.0)
     return float(np.mean(ious))
 
 
-def align_mesh(capture: Capture, rest_frame: int, verts: np.ndarray, faces: np.ndarray):
+def align_mesh(capture: Capture, obj: int, rest_frame: int, verts: np.ndarray, faces: np.ndarray):
     """Similarity transform of a generated mesh onto the rest frame. Returns aligned vertices and IoU."""
     cams = capture.cameras()
-    masks = capture.read_masks(rest_frame)
-    hv, hf = load_rest_hull_mesh(capture, rest_frame)
+    labels = [capture.read_labels(c.name, rest_frame) for c in cams]
+    hv, hf = load_rest_hull_mesh(capture, obj, rest_frame)
     # normalise: centre at origin, size 1
     v = verts - verts.mean(0)
     v /= np.linalg.norm(v, axis=1).max()
@@ -91,32 +97,31 @@ def align_mesh(capture: Capture, rest_frame: int, verts: np.ndarray, faces: np.n
     best = (-1.0, None)
     for R in _rotations():
         cand = v @ R.T * radius + hv.mean(0)
-        iou = silhouette_iou(cams, masks, cand, faces)
+        iou = silhouette_iou(cams, labels, obj, cand, faces)
         if iou > best[0]:
             best = (iou, cand)
     R, t, s = icp(best[1][::max(1, len(best[1]) // 3000)], hv[::max(1, len(hv) // 6000)], scale=True)
     aligned = s * best[1] @ R.T + t
-    return aligned, silhouette_iou(cams, masks, aligned, faces, 0.5)
+    return aligned, silhouette_iou(cams, labels, obj, aligned, faces, 0.5)
 
 
 class AITemplateAdapter(TemplateAdapter):
     name = "ai_template"
 
-    def __init__(self, mesh_path: str | None = None, smooth_iters: int = 0, target_faces: int = 6000):
+    def __init__(self, mesh_path: str | None = None, smooth_iters: int = 0):
         self.mesh_path = mesh_path
         self.smooth_iters = smooth_iters
-        self.target_faces = target_faces
 
-    def build(self, capture: Capture, rest_frame: int) -> Template:
+    def build(self, capture: Capture, obj: int, rest_frame: int) -> Template:
         if not self.mesh_path:
-            paths = prepare_inputs(capture, rest_frame)
+            paths = prepare_inputs(capture, obj, rest_frame)
             raise RuntimeError(
-                "AI template: input crops written to "
-                f"{paths[0].parent}. Run TRELLIS or Hunyuan3D-2 on them (GPU, see their READMEs), "
-                "then rerun with --mesh path/to/generated.glb")
+                f"AI template for object {obj}: input crops written to {paths[0].parent}. "
+                "Run TRELLIS or Hunyuan3D-2 on them (GPU, see their READMEs), then set this object's "
+                '"mesh" in objects.json to the generated file and run the template stage again')
         v, f = load_mesh(self.mesh_path)
-        v, iou = align_mesh(capture, rest_frame, v, f)
+        v, iou = align_mesh(capture, obj, rest_frame, v, f)
         if self.smooth_iters:
             v = taubin_smooth(v, f, self.smooth_iters)
-        return Template(v, f, motion="graph", rest_frame=rest_frame, adapter=self.name,
+        return Template(v, f, motion="graph", obj=obj, rest_frame=rest_frame, adapter=self.name,
                         data={"alignment_iou": np.array(iou)})

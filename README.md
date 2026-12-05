@@ -1,56 +1,54 @@
 # MultiView4D
 
-**Template-based 4D reconstruction of a moving object from 4 synchronized phone videos.**
+**Template-based 4D reconstruction of moving objects from 4 synchronized phone videos.**
 Computer vision project, ENIS.
 
-Four phones around an object, about 90° apart, film it moving. The pipeline
-builds **one complete 3D model of the object** (a template) and moves it frame by
-frame so that, seen from each phone, it matches what the phone filmed. The
-result is an animated mesh with the same triangles in every frame: a stable
-animation, a texture that sticks to the surface, a file Blender can open, and a
-viewer you can look through each phone's eyes with.
+Four phones around a scene, about 90° apart, film one or several objects moving
+(they may pass in front of each other). For each object the pipeline builds
+**one complete 3D model** (a template) and moves it frame by frame so that, seen
+from each phone, it matches what the phone filmed. The result is one animated
+mesh per object with the same triangles in every frame: a stable animation, a
+texture that sticks to the surface, one GLB file Blender can open, and a viewer
+you can look through each phone's eyes with.
 
 ```
-capture -> sync -> calibrate (ChArUco) -> masks -> measure (hull + depth)
-        -> template (generic | rigid | AI | person) -> 4D tracking
-        -> texture -> export (GLB, viewer) -> evaluation
+capture -> sync (clap) -> calibrate (ChArUco) -> masks (SAM 3.1, objects matched across cameras)
+        -> measure (occlusion-aware hulls + Depth Anything 3) -> template per object (person | ai | rigid)
+        -> CoTracker3 tracks -> 4D tracking per object (occlusion-aware) -> texture -> export -> evaluation
 ```
 
 The full design, milestones and acceptance tests are in [PLAN.md](PLAN.md).
 
 ---
 
-## 1. Install
+## 1. Install (machine with an NVIDIA GPU)
 
 ```bash
-# Python 3.10+ and ffmpeg (Windows: winget install ffmpeg; macOS: brew install ffmpeg)
+# Python 3.10+ and ffmpeg (Windows: winget install ffmpeg)
 python -m venv .venv
-.venv\Scripts\activate          # Windows   (Linux/macOS: source .venv/bin/activate)
-pip install -r requirements.txt
-python -m pytest -q tests/test_core.py        # 13 fast tests, a few seconds
+.venv\Scripts\activate          # Windows   (Linux: source .venv/bin/activate)
+pip install -r requirements.txt  # install torch with CUDA first (pytorch.org)
+python -m pytest -q tests/test_core.py        # fast tests, a few seconds
 ```
 
-Everything up to and including tracking runs on a laptop CPU. GPU tools
-(SAM 3, Depth Anything 3, CoTracker3, gsplat, TRELLIS, EasyMocap) are optional
-and listed in `requirements-gpu.txt`.
+Then install the GPU models listed in `requirements-gpu.txt` (SAM 3.1, Depth
+Anything 3, CoTracker3; TRELLIS or Hunyuan3D-2 for "ai" templates; EasyMocap +
+SMPL-X for people; gsplat optional).
 
 ## 2. Try it on a synthetic scene (no phones needed)
 
+`synth` renders a scene with ground truth (`gt/`): by default two objects, a
+bending cylinder and a box that crosses in front of it, so occlusions happen.
+
 ```bash
-python -m cli.mv4d synth  --out captures/synth_rigid --scene rigid      # ~40 s
-python -m cli.mv4d calib  --capture captures/synth_rigid --board synthetic
-python -m cli.mv4d masks  --capture captures/synth_rigid
-python -m cli.mv4d measure --capture captures/synth_rigid --resolution 96
-python -m cli.mv4d template --capture captures/synth_rigid --object rigid   # ~2-4 min
-python -m cli.mv4d track  --capture captures/synth_rigid                   # ~2 min
-python -m cli.mv4d appearance --capture captures/synth_rigid
-python -m cli.mv4d export --capture captures/synth_rigid
-python -m cli.mv4d eval   --capture captures/synth_rigid
+python -m cli.mv4d synth   --out captures/synth_multi
+python -m cli.mv4d masks   --capture captures/synth_multi --prompts box cylinder
+#   -> set "template" of both objects to "rigid" (box) / "ai" (cylinder) in captures/synth_multi/objects.json
+python -m cli.mv4d all     --capture captures/synth_multi
 ```
 
-Open `captures/synth_rigid/export/viewer.html` in a browser, and read
-`captures/synth_rigid/eval/metrics.md`. Scenes: `rigid`, `articulated`, `soft`.
-Synthetic scenes include the ground truth (`gt/`), so every stage is measured.
+Open `captures/synth_multi/export/viewer.html` in a browser, and read
+`captures/synth_multi/eval/metrics.md`. Other scenes: `rigid`, `articulated`, `soft` (one object).
 
 ## 3. Real capture
 
@@ -59,72 +57,97 @@ Synthetic scenes include the ground truth (`gt/`), so every stage is measured.
 2. **Film** (details in PLAN.md section 6): 4 phones on tripods, about 90° apart,
    1-2 m away, **looking down 25-45°**; 60 fps, locked focus/exposure/white
    balance, stabilisation off. Without moving the phones record:
-   `board/` (3 s, board flat where the object will be), `empty/` (3 s, empty
-   scene), optionally `lens/` (board waved in front of each phone, 20-30 s),
-   then the take: clap, rest pose 2-3 s, motion 5-10 s, clap.
+   `lens/` (board waved in front of each phone, 20-30 s), `board/` (3 s, board
+   flat where the objects will be), then the take: clap, **rest pose 2-3 s with
+   the objects apart** (no object hiding another), motion 5-10 s, clap.
 3. Put the videos in a capture folder:
 
 ```
 captures/take01/
   raw/   cam_00.mp4 cam_01.mp4 cam_02.mp4 cam_03.mp4
-  board/ cam_00.mp4 ...        empty/ cam_00.mp4 ...        lens/ cam_00.mp4 ...  (optional)
+  lens/  cam_00.mp4 ...        board/ cam_00.mp4 ...
 ```
 
 4. Run:
 
 ```bash
-python -m cli.mv4d sync  --capture captures/take01 --fps 30 --width 1280
-python -m cli.mv4d all   --capture captures/take01 --object generic --board a4
+python -m cli.mv4d sync   --capture captures/take01 --fps 30 --width 1280
+python -m cli.mv4d calib  --capture captures/take01 --board a4
+python -m cli.mv4d masks  --capture captures/take01 --prompts person ball
+#   check masks/contact_cam_XX.jpg, then edit objects.json (next section)
+python -m cli.mv4d all    --capture captures/take01
 ```
 
-or stage by stage as in section 2. Every stage writes a `report.json` in its
-folder; masks also write contact sheets (`masks/contact_cam_XX.jpg`) to check by eye.
+or stage by stage (`measure`, `template`, `tracks2d`, `track`, `appearance`,
+`export`, `eval`; per-object stages accept `--objects 1 2`). Every stage writes a
+`report.json`; per-object results go in `obj_01/`, `obj_02/`, ... sub-folders.
 
-## 4. Which template?
+## 4. Several objects: objects.json and templates
 
-| `--object` | Use for | How the template is made | Motion |
+The masks stage finds every instance of every prompt with SAM 3.1 in each
+camera, then gives each object ONE id in all cameras: the union visual hull at
+the rest frame is split into 3D blobs, and each camera's instances are matched
+to the blobs (Hungarian assignment on their overlap). Label masks store the id
+of each pixel (0 background, 1..254 objects). It writes `objects.json`:
+
+```json
+{"objects": [{"id": 1, "prompt": "person", "template": "person", "easymocap": "path/to/output"},
+             {"id": 2, "prompt": "ball",   "template": "rigid"}],
+ "rest_frame": 0}
+```
+
+| `template` | Use for | How the template is made | Motion |
 |---|---|---|---|
-| `generic` | anything (default, always works) | smoothed visual hull of the rest frame | deformation graph |
+| `person` | people | SMPL-X fitted with EasyMocap; set `"easymocap"` to its output folder | SMPL-X pose |
+| `ai` | any object (default) | TRELLIS / Hunyuan3D-2 mesh, aligned automatically; set `"mesh"` to the generated file | deformation graph |
 | `rigid` | objects that do not bend | one hull carved from ALL frames (shape-from-silhouette across time) | rotation + translation |
-| `ai` | any object, best shape | TRELLIS / Hunyuan3D-2 mesh (GPU), aligned automatically | deformation graph |
-| `person` | people | SMPL-X fitted with EasyMocap (GPU, external) | SMPL-X pose |
 
-For `ai`: run `template --object ai` once without `--mesh`; it writes masked
-crops to `template/ai_inputs/`. Generate a mesh from them with TRELLIS or
-Hunyuan3D-2 on a GPU, then run `template --object ai --mesh generated.glb`.
+For `ai`: run `template` once without `"mesh"`; it writes crops of the object to
+`template/obj_kk/ai_inputs/`. Generate a mesh from them with TRELLIS or
+Hunyuan3D-2, set `"mesh"`, and run `template` again.
+
+**Occlusions.** When one object hides another, the hidden object's pixels are
+not "background": nothing there says it is absent. So every step treats pixels
+of another object as *unknown* for this one:
+* hulls: only background pixels carve; voxels are then given to the object that
+  is seen in front (z-buffer per pixel);
+* rigid fusion across time: pixels of other objects do not vote;
+* tracking: the outline term only uses outline pixels next to background, the
+  photometric term only pixels that show this object, IoU ignores occluder pixels;
+* point tracks only count while their pixel shows the object.
 
 ## 5. What is in the code
 
 | Folder | Milestone | Contents |
 |---|---|---|
 | `synthetic/` | M1 | test scenes with ground truth, rendered on CPU |
-| `mv4d/sync.py` | M2 | clap / flash sync, drift check, frame export |
+| `mv4d/sync.py` | M2 | clap sync, drift check, frame export |
 | `mv4d/calib/` | M3 | ChArUco board + PDF, lens and pose calibration, exports to COLMAP / nerfstudio / EasyMocap / Blender |
-| `mv4d/masks/` | M4 | empty-scene subtraction (CPU), SAM 3 / SAM 2 adapters (GPU), cleaning |
-| `mv4d/measure/` | M5 | visual hull (voxel carving), Depth Anything 3 + metric alignment, point fusion |
-| `mv4d/template/` | M6 | template adapters (generic, rigid fusion, AI, SMPL-X) |
-| `mv4d/track/` | M7 | motion models, energy terms, the tracker, 2D point tracks |
-| `mv4d/appearance/` | M8 | UV texture baking; mesh-bound Gaussians (GPU) |
-| `mv4d/export/` | M9 | smoothing, animated GLB, PLY frames, HTML viewer |
-| `mv4d/eval/` | M10 | metrics, leave-one-camera-out, tables and plots |
-| `mv4d/cameras.py`, `render_cpu.py`, `geometry.py`, `io.py` | | camera model, CPU rasterizer, Kabsch / ICP / triangulation, capture folder |
-| `cli/mv4d.py` | | command line |
-| `learning/` | | week-1 exercises (triangulation, checkerboard) |
+| `mv4d/external/sam.py`, `mv4d/masks/` | M4 | SAM 3.1 instances, cross-camera matching (`associate.py`), cleaning, contact sheets |
+| `mv4d/measure/` | M5 | occlusion-aware visual hulls (voxel carving + labelling), Depth Anything 3 + metric alignment, point fusion |
+| `mv4d/template/` | M6 | template adapters (SMPL-X person, AI mesh, rigid fusion) |
+| `mv4d/track/` | M7 | motion models, energy terms, the tracker, CoTracker3 point tracks |
+| `mv4d/appearance/` | M8 | UV texture baking; mesh-bound Gaussians (gsplat) |
+| `mv4d/export/` | M9 | smoothing, one animated GLB for all objects, PLY frames, HTML viewer |
+| `mv4d/eval/` | M10 | per-object metrics, Route A baseline, leave-one-camera-out, tables and plots |
+| `mv4d/cameras.py`, `render_cpu.py`, `geometry.py`, `io.py` | | camera model, rasterizer, Kabsch / ICP / triangulation, capture folder and label masks |
+| `cli/mv4d.py`, `mv4d/pipeline.py` | | command line, one function per stage |
+| `synthetic/`, `tests/` | | test scenes with ground truth; tests (GPU models replaced by ground-truth stand-ins in `tests/fakes.py`) |
 
 ### The tracker in one paragraph
 
-For every frame, starting from the rest frame, the motion parameters are
-optimised with Adam (coarse to fine) to minimise
+Each object is tracked on its own. For every frame, starting from the rest
+frame, its motion parameters are optimised with Adam (coarse to fine) to minimise
 
 `E = E_sil + E_out + E_photo + E_trk + E_pts + E_reg + E_temp`
 
 * **E_sil / E_out**: a 2D Chamfer distance between the mask and the projected
   surface in every camera (every outline pixel covered; every surface point inside).
 * **E_photo**: each surface point keeps its rest-frame colour; in cameras that
-  see it head-on the image colour must match. This sees motion *inside* the
-  outline (spinning, sliding).
-* **E_trk**: optional optical-flow tracks (`tracks2d`) attached to vertices.
-* **E_pts**: optional fused depth points.
+  see it head-on (and where the pixel shows this object) the image colour must
+  match. This sees motion *inside* the outline (spinning, sliding).
+* **E_trk**: CoTracker3 point tracks, each attached to a template vertex.
+* **E_pts**: the object's fused Depth Anything 3 points must lie on the surface.
 * **E_reg**: as-rigid-as-possible (deformation graph), **E_temp**: smooth motion.
 
 Frames start from a constant-velocity prediction; a frame whose silhouette IoU
@@ -133,40 +156,67 @@ re-optimises every frame with both neighbours.
 
 ## 6. Results on the synthetic scenes (CPU, 30 frames, 960x720)
 
+The GPU models were replaced by ground-truth stand-ins (`tests/fakes.py`): SAM
+by the true masks with ids shuffled per camera, Depth Anything 3 by the true
+depth with a wrong scale and shift per camera. So these numbers test everything
+AROUND the models, not the models themselves.
+
+**Two objects with occlusions** (`synth --scene multi`: a box crossing in front of a bending cylinder)
+
+| Step | Result |
+|---|---|
+| Matching objects across cameras | 99.9 % of object pixels get the right id in every camera |
+| Visual hull of the hidden object, at the most occluded frame | naive per-object hull keeps 29 % of the true surface, occlusion-aware hull **99 %** |
+| Depth alignment (per camera) | wrong scale/shift recovered exactly; fused points ~1 mm from the true surface |
+| Box (rigid fusion, 1 round), tracked | IoU 0.91 (min 0.87), **Chamfer 14.6 mm** (per-frame hull: 23.1 mm, worst frame 39 mm, IoU down to 0.38) |
+| Cylinder (hull template, deformation graph), tracked | IoU 0.97 (min 0.93), **Chamfer 4.4 mm** (per-frame hull: 7.8 mm) |
+| Whole scene re-rendered (textured) | PSNR 22.6 dB, SSIM 0.87 (in-sample) |
+
+**One object** (earlier runs, same tracker)
+
 | Scene / setting | Silhouette IoU | Surface error (Chamfer) | Other |
 |---|---|---|---|
 | Calibration (lens clips) | | | rotation error 0.04-0.35°, camera position < 1 cm |
-| Calibration (floor board only, shared focal) | | | rotation < 0.12°, position ~3 cm (focal 1 % off) |
-| Masks (empty-scene subtraction) | 0.982 vs ground truth | | |
 | Visual hull | | contains 99.3-99.8 % of the true surface | |
 | **Rigid** box, rigid-fusion template | 0.94 (min 0.92) | **9.2 mm** (per-frame hull: 18.0 mm) | rotation error 1.3° mean, position 2.2 mm |
-| **Articulated** (bends + spins 70°), generic hull template | 0.94-0.96 | 6.7-7.1 mm (hull: 6.9 mm) | spin recovered 19° of 70°; surface drift 23 mm |
-| **Articulated**, accurate template (AI-template path) | 0.965 | **4.9 mm** | spin recovered **67° of 70°**; drift **9.7 mm** |
-| **Soft** ball (squash and stretch), generic hull template | 0.98 (min 0.97) | 9.7 mm (hull: 10.6 mm) | surface drift 12.3 mm |
+| **Articulated** (bends + spins 70°), accurate template (AI-template path) | 0.965 | **4.9 mm** (hull: 6.9 mm) | spin recovered **67° of 70°**; drift **9.7 mm** |
 
 What this shows (useful for the report):
 
-* Tracking a template beats the per-frame visual hull when the template is good
-  (rigid: half the surface error) and gives one consistent mesh over time.
+* Tracking a template beats the per-frame visual hull and gives one consistent
+  mesh per object over time. With occlusions the gap grows: the per-frame hull of
+  a hidden object breaks down, the tracked template does not.
+* The box floats 14 cm above the floor (like a carried object) and turns only
+  about the vertical axis, so **no camera ever sees its underside**: its hull,
+  and so the rigid-fusion template, extend about 12 cm too far down (template
+  0.34 m tall instead of 0.22 m). That is most of its 14.6 mm Chamfer error. An
+  object resting on the floor does not have this problem (the floor bounds it);
+  for carried objects an "ai" template (complete shape) avoids it.
+* Occlusion handling has to be explicit: if another object's pixels counted as
+  "not this object", the hidden object would be carved away.
 * **The template is what limits Route C.** With 4 cameras 90° apart, the hull of
   a round object has a roughly square cross-section; spinning a square changes its
   outline, so the silhouette terms resist the true spin. With an accurate template
   (rigid fusion, AI template, SMPL-X) the photometric term recovers the motion.
 * Known limitation: frame-to-frame jitter of the deformation graph (mean vertex
-  acceleration ~5-7 mm/frame² vs ~1 for the true motion) is reduced to ~2 by the
+  acceleration several mm/frame² vs ~1 for the true motion) is reduced by the
   export smoothing; a stronger temporal model is a good next step.
 
 ## 7. Tests
 
 ```bash
 python -m pytest -q tests/test_core.py        # unit tests, seconds
-python -m pytest -q tests/test_pipeline.py    # calibration + end-to-end on small scenes, ~8 min on CPU
+python -m pytest -q tests/test_pipeline.py    # calibration + two-object scene end to end, ~4 min on CPU
 ```
+
+The pipeline tests replace SAM 3.1, Depth Anything 3 and CoTracker3 with
+ground-truth stand-ins (`tests/fakes.py`), passed through the same hooks
+(`instance_fn`, `depth_fn`, `track_fn`) the models use.
 
 ## 8. What was not tested here
 
 The GPU adapters were written against each project's documented API but could
-not be run in the CPU build environment: SAM 3 / SAM 2 (`mv4d/external/sam.py`),
+not be run in the CPU build environment: SAM 3.1 (`mv4d/external/sam.py`),
 Depth Anything 3 (`mv4d/measure/depth.py: predict_depth_da3`), CoTracker3
 (`mv4d/track/tracks2d.py: cotracker_video`), gsplat Gaussians
 (`mv4d/appearance/gaussians.py`), SMPL-X / EasyMocap (`mv4d/template/smplx_person.py`).

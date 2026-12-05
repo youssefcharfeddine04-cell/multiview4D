@@ -9,9 +9,6 @@ between videos. Then every video is cut so that frame 0 is the clap instant.
 Input : captures/<name>/raw/cam_XX.mp4
 Output: captures/<name>/frames/cam_XX/frame_NNNNN.png  (identical numbering)
         captures/<name>/sync.json                      (offsets, fps, drift check)
-
-Fallback without sound: method="flash" finds a sudden brightness jump instead
-(a phone flashlight pointed at all cameras).
 """
 from __future__ import annotations
 
@@ -48,15 +45,6 @@ def load_audio(video: Path, sr: int = 16000) -> np.ndarray:
     return x / 32768.0
 
 
-def brightness_curve(video: Path, t0: float, t1: float, fps: float) -> np.ndarray:
-    """Mean brightness of each frame between t0 and t1 (computed on tiny frames)."""
-    w, h = 64, 36
-    raw = subprocess.run(["ffmpeg", "-v", "error", "-ss", str(t0), "-t", str(t1 - t0), "-i", str(video),
-                          "-vf", f"scale={w}:{h},format=gray", "-r", str(fps), "-f", "rawvideo", "-"],
-                         capture_output=True, check=True).stdout
-    return np.frombuffer(raw, dtype=np.uint8).reshape(-1, h * w).mean(axis=1)
-
-
 # ------------------------------------------------------------------ event detection
 def clap_time(x: np.ndarray, sr: int, t0: float, t1: float, hop_s: float = 0.002) -> float:
     """Time (s) of the sharpest rise in loudness between t0 and t1."""
@@ -68,13 +56,8 @@ def clap_time(x: np.ndarray, sr: int, t0: float, t1: float, hop_s: float = 0.002
     return t0 + int(np.argmax(rise)) * hop / sr
 
 
-def flash_time(video: Path, t0: float, t1: float, fps: float) -> float:
-    b = brightness_curve(video, t0, t1, fps)
-    return t0 + int(np.argmax(np.diff(b, prepend=b[0]))) / fps
-
-
 # ------------------------------------------------------------------ main entry
-def sync_capture(capture: Capture, method: str = "audio", fps: float = 30.0, search_s: float = 5.0,
+def sync_capture(capture: Capture, fps: float = 30.0, search_s: float = 5.0,
                  skip_s: float = 0.5, duration_s: float | None = None, width: int | None = None) -> dict:
     """Find the clap in every raw video, then export synced frames.
 
@@ -89,13 +72,9 @@ def sync_capture(capture: Capture, method: str = "audio", fps: float = 30.0, sea
     for v in videos:
         dur = video_duration(v)
         win = min(search_s, dur / 2)            # start and end windows must not overlap
-        if method == "audio":
-            audio[v] = load_audio(v)
-            t_start = clap_time(audio[v], 16000, 0.0, win)
-            t_end = clap_time(audio[v], 16000, dur - win, dur)
-        else:
-            t_start = flash_time(v, 0.0, win, fps)
-            t_end = flash_time(v, dur - win, dur, fps)
+        audio[v] = load_audio(v)
+        t_start = clap_time(audio[v], 16000, 0.0, win)
+        t_end = clap_time(audio[v], 16000, dur - win, dur)
         info.append(dict(camera=v.stem, video=str(v), duration=dur, start_event=t_start, end_event=t_end))
 
     # Drift check: time between the two claps must be the same in every video.
@@ -109,7 +88,7 @@ def sync_capture(capture: Capture, method: str = "audio", fps: float = 30.0, sea
     if duration_s:
         length = min(length, duration_s)
 
-    report = dict(method=method, fps=fps, skip_s=skip_s, length_s=length,
+    report = dict(fps=fps, skip_s=skip_s, length_s=length,
                   max_drift_ms=float(np.abs(drift_ms).max()), frame_ms=1000 / fps, cameras=info)
     if report["max_drift_ms"] > 1000 / fps:
         report["warning"] = "drift larger than one frame: check constant frame rate or the detected claps"

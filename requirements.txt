@@ -1,13 +1,15 @@
-# Core (CPU, Windows/Linux/macOS). Python 3.10+.
+# MultiView4D. Python 3.10+, a machine with an NVIDIA GPU (CUDA).
 numpy>=1.26
 scipy>=1.11
 opencv-contrib-python>=4.8      # ChArUco detector API (cv2.aruco.CharucoDetector)
 scikit-image>=0.22
 trimesh>=4.0
-torch>=2.2                      # CPU build is enough; CUDA build for speed
+torch>=2.2                      # CUDA build: see pytorch.org for the install command
 xatlas>=0.0.9
 pygltflib>=1.16
 Pillow>=10
 matplotlib>=3.8
 pytest>=8
+lpips                           # LPIPS metric
 # external programs: ffmpeg + ffprobe on the PATH
+# GPU models: see requirements-gpu.txt
