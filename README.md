@@ -61,7 +61,22 @@ python -m cli.mv4d all     --capture captures/synth_multi
 Open `captures/synth_multi/export/viewer.html` in a browser, and read
 `captures/synth_multi/eval/metrics.md`. Other scenes: `rigid`, `articulated`, `soft` (one object).
 
-## 3. Real capture
+## 3. A public dataset: BEHAVE
+
+BEHAVE (Bhatnagar et al., CVPR 2022) has people handling objects filmed by 4 calibrated,
+synchronised cameras around them. `import-behave` turns one recording into a capture folder
+(it replaces `sync` and `calib`: timestamp sync, undistortion, camera conversion, floor at
+y = 0 fitted with RANSAC on the empty-scene depth). Step-by-step guide: [RUN.md](RUN.md).
+
+```bash
+python tools/get_behave_sample.py --accept-licence --seq boxsmall      # one sequence, not the whole dataset
+python -m cli.mv4d import-behave --videos data/behave/video --calibs data/behave/calibs \
+    --seq <sequence> --out captures/behave01
+```
+
+BEHAVE licence: research only, no redistribution, faces blurred in published images, cite the paper.
+
+## 3b. Real capture
 
 1. **Print the board**: `python -m cli.mv4d board --paper a4 --out board_a4.pdf`.
    Print at 100 % ("actual size") and check one square with a ruler (50 mm on A4).
@@ -172,6 +187,7 @@ of another object as *unknown* for this one:
 | `mv4d/export/` | M9 | smoothing, one animated GLB for all objects, PLY frames, HTML viewer |
 | `mv4d/eval/` | M10 | per-object metrics, Route A baseline, leave-one-camera-out, tables and plots |
 | `mv4d/cameras.py`, `render_cpu.py`, `geometry.py`, `io.py` | | camera model, rasterizer, Kabsch / ICP / triangulation, capture folder and label masks |
+| `mv4d/importers/behave.py`, `tools/get_behave_sample.py` | | BEHAVE recording -> capture folder; download of one sequence |
 | `cli/mv4d.py`, `mv4d/pipeline.py` | | command line, one function per stage |
 | `synthetic/`, `tests/` | | test scenes with ground truth; tests (GPU models replaced by ground-truth stand-ins in `tests/fakes.py`) |
 

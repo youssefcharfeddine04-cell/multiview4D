@@ -37,6 +37,13 @@ def stage_synth(out: str, scene: str = "multi", frames: int = 30, with_calib: bo
     return Capture(make_scene(Path(out), scene, frames, with_calib=with_calib, **kw))
 
 
+def stage_import_behave(videos: str, seq: str, calibs: str, out: str, fps: float = 15.0, start: float = 1.0,
+                        duration: float | None = 10.0, width: int | None = 960) -> dict:
+    """A BEHAVE recording -> capture folder (replaces sync and calib)."""
+    from .importers.behave import import_behave
+    return import_behave(Path(videos), seq, Path(calibs), Path(out), fps, start, duration, width)
+
+
 def stage_sync(cap: Capture, fps: float = 30, skip: float = 0.5, duration: float | None = None,
                width: int | None = None) -> dict:
     from .sync import sync_capture

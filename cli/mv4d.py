@@ -2,6 +2,8 @@
 MultiView4D command line: one sub-command per pipeline stage.
 
     python -m cli.mv4d synth      --out captures/synth_multi                (test scene, 2 objects)
+    python -m cli.mv4d import-behave --videos data/behave/video --calibs data/behave/calibs \
+                                     --seq Date01_Sub01_boxsmall_hand --out captures/behave01   (instead of sync + calib)
     python -m cli.mv4d sync       --capture captures/take01
     python -m cli.mv4d board      --paper a4 --out board_a4.pdf
     python -m cli.mv4d calib      --capture captures/take01 --board a4
@@ -53,6 +55,16 @@ def main(argv=None):
     s.add_argument("--scene", choices=["multi", "rigid", "articulated", "soft"], default="multi")
     s.add_argument("--frames", type=int, default=30)
     s.add_argument("--no-calib", action="store_true", help="do not write the true cameras (test calibration)")
+
+    s = sub.add_parser("import-behave", help="BEHAVE recording -> capture folder (replaces sync and calib)")
+    s.add_argument("--videos", required=True, help="folder with <seq>.<k>.color.mp4 and <seq>.<k>.time.json")
+    s.add_argument("--calibs", required=True, help="BEHAVE calibs folder (intrinsics/, DateXX/config, DateXX/background)")
+    s.add_argument("--seq", required=True, help="sequence name, e.g. Date01_Sub01_boxsmall_hand")
+    s.add_argument("--out", required=True, help="capture folder to write")
+    s.add_argument("--fps", type=float, default=15, help="output frame rate (BEHAVE records at 30)")
+    s.add_argument("--start", type=float, default=1.0, help="seconds skipped at the start")
+    s.add_argument("--duration", type=float, default=10.0, help="seconds kept (0 = all)")
+    s.add_argument("--width", type=int, default=960, help="resize frames to this width (0 = keep 2048)")
 
     s = sub.add_parser("sync", help="find the clap, export synced frames")
     s.add_argument("--capture", required=True)
@@ -121,6 +133,11 @@ def main(argv=None):
     if a.cmd == "synth":
         cap = P.stage_synth(a.out, a.scene, a.frames, with_calib=not a.no_calib)
         print(f"wrote {cap.root}")
+        return
+    if a.cmd == "import-behave":
+        _print(P.stage_import_behave(a.videos, a.seq, a.calibs, a.out, a.fps, a.start, a.duration or None,
+                                     a.width or None))
+        print(f"wrote {a.out}: next, python -m cli.mv4d masks --capture {a.out} --prompts person <object>")
         return
     if a.cmd == "board":
         print(f"wrote {P.stage_board(a.paper, a.out)}")
