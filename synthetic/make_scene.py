@@ -15,6 +15,7 @@ multi       : TWO objects - the bending cylinder, and a box that slides past it 
               it from some cameras (tests the multi-object / occlusion pipeline) - plus
               two things that never move: a stool INSIDE the square between the cameras
               (must be rebuilt by the static stage) and a pillar OUTSIDE it (must be ignored)
+contact     : the bending cylinder and a box pressed against it in EVERY frame (objects never apart)
 
 Output (captures/<name>/)
 -------------------------
@@ -77,12 +78,12 @@ class Scene:
     offset: where the object stands (added to every frame), so several objects can share a scene.
     """
 
-    PROMPTS = {"rigid": "box", "articulated": "cylinder", "soft": "ball", "crossing": "box"}
+    PROMPTS = {"rigid": "box", "articulated": "cylinder", "soft": "ball", "crossing": "box", "leaning": "box"}
 
     def __init__(self, kind: str, offset=(0.0, 0.0, 0.0), seed: int = 1):
         self.kind = kind
         self.offset = np.asarray(offset, float)
-        if kind in ("rigid", "crossing"):
+        if kind in ("rigid", "crossing", "leaning"):
             v, f = _dense(trimesh.creation.box((0.34, 0.22, 0.18)), 0.03)
         elif kind == "articulated":
             v, f = _dense(trimesh.creation.capsule(height=0.46, radius=0.075, count=[24, 24]), 0.03)
@@ -108,6 +109,11 @@ class Scene:
             c0 = v.mean(0)
             centre = np.array([0.55 - 1.1 * s, 0.25, 0.0])
             return (v - c0) @ rotation_y(90 * s).T + centre
+        if self.kind == "leaning":
+            # stands on the floor pressed against the cylinder's side, sliding a little sideways
+            c0 = v.mean(0)
+            centre = np.array([-0.05 + 0.10 * np.sin(2 * np.pi * s), 0.11, 0.06])
+            return (v - c0) @ rotation_y(10 * np.sin(2 * np.pi * s)).T + centre
         if self.kind == "rigid":
             c0 = v.mean(0)
             R = rotation_y(120 * s) @ rodrigues(np.array([np.radians(20) * np.sin(2 * np.pi * s), 0, 0]))
@@ -255,7 +261,11 @@ def make_scene(out: Path, scene: str = "multi", frames: int = 30, width: int = 9
     out = Path(out)
     if out.exists():
         shutil.rmtree(out)
-    if scene == "multi":
+    if scene == "contact":
+        # the two objects touch in EVERY frame (tests matching objects across cameras without gaps)
+        objects = [Scene("articulated", offset=(-0.05, 0.0, -0.10), seed=1), Scene("leaning", seed=5)]
+        props = []
+    elif scene == "multi":
         objects = [Scene("articulated", offset=(-0.05, 0.0, -0.10), seed=1), Scene("crossing", offset=(0, 0, 0.25), seed=5)]
         props = static_props()
     else:

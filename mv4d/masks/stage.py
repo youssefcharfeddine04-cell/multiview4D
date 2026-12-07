@@ -53,14 +53,15 @@ def run_masks(capture: Capture, prompts: list[str], rest_frame: int = 0,
         for i, r in enumerate(raw):                          # keep the raw result for inspection
             write_labels(capture.path("masks_raw", cam, f"frame_{i:05d}.png"), np.minimum(r % 1000, 254))
 
-    # 2. match objects across cameras, starting the search at the rest frame
-    candidates = [rest_frame] + [t for t in range(0, T, max(1, T // 30)) if t != rest_frame]
+    # 2. match objects across cameras, with voxel counts summed over ~30 frames spread over the take
+    candidates = sorted({rest_frame, *range(0, T, max(1, T // 30))})
     area = CaptureArea.of(capture)                # only objects inside the square between the cameras
     write_previews(capture, area, rest_frame)
     assoc = associate(cams, raw_seq, candidates, area=area)
 
     # 3. global labels, cleaned per frame (SAM's video memory already keeps them stable over time)
-    report = {"prompts": prompts, "reference_frame": assoc["frame"], "n_objects": assoc["n_objects"],
+    report = {"prompts": prompts, "matching_frames": assoc["frames"], "reference_camera": assoc["reference_camera"],
+              "matching_warnings": assoc["warnings"], "n_objects": assoc["n_objects"],
               "mapping": {c: {str(k): v for k, v in m.items()} for c, m in assoc["mapping"].items()}}
     ids = list(range(1, assoc["n_objects"] + 1))
     report["objects"] = {}
@@ -73,8 +74,8 @@ def run_masks(capture: Capture, prompts: list[str], rest_frame: int = 0,
         write_rgb(capture.masks_dir / f"contact_{cam}.jpg",
                   contact_sheet([read_rgb(p) for p in paths], seq, every=max(1, T // 18)))
 
-    # 4. objects.json (prompt of each object = the prompt of its instance in camera 0)
-    inv0 = {g: r for r, g in assoc["mapping"][names[0]].items()}
+    # 4. objects.json (prompt of each object = the prompt of its instance in the reference camera)
+    inv0 = {g: r for r, g in assoc["mapping"][assoc["reference_camera"]].items()}
     objects = [{"id": k, "prompt": prompt_of[inv0[k]], "template": default_template(prompt_of[inv0[k]])}
                for k in ids]
     capture.save_objects(objects, rest_frame=rest_frame)

@@ -57,6 +57,26 @@ def test_objects_matched_across_cameras(multi):
     assert agree / total > 0.98
 
 
+def test_objects_matched_when_they_touch_in_every_frame(tmp_path):
+    """A box pressed against the cylinder for the whole take: the hull is one blob in every
+    frame, and the ids must still be matched (voxels painted by each camera)."""
+    import cv2
+    from mv4d.eval.stage import match_ground_truth
+    cap = P.stage_synth(str(tmp_path / "contact"), "contact", frames=8, width=480, height=360, lens=False)
+    rep = P.stage_masks(cap, ["box", "cylinder"], rest_frame=0, instance_fn=fake_sam(cap, seed=3))
+    assert rep["n_objects"] == 2
+    gt_of = match_ground_truth(cap, [1, 2], range(cap.num_frames()))
+    assert sorted(gt_of.values()) == [1, 2]
+    agree = total = 0
+    for c in cap.camera_names():
+        for t in range(cap.num_frames()):
+            ours, gt = cap.read_labels(c, t), _gt_labels(cap, c, t)
+            for k, g in gt_of.items():
+                agree += ((ours == k) & (gt == g)).sum()
+            total += (gt > 0).sum()
+    assert agree / total > 0.98
+
+
 def test_occlusion_aware_hulls_keep_hidden_parts(multi):
     """Each object's hull must contain its true surface, even where the other object hides it."""
     from mv4d.eval.stage import match_ground_truth

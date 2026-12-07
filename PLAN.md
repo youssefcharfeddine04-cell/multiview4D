@@ -14,7 +14,8 @@ SAM 2, the no-depth mode, optical-flow tracks, the generic hull template, flash
 sync, floor-only lens calibration, `learning/`). Changes:
 
 * **Masks (M4)**: SAM 3.1 instances for each prompt; one id per object in all
-  cameras (union hull split into 3D blobs, Hungarian matching at the rest frame);
+  cameras (each camera paints the union hull's voxels with its ids, shared voxels
+  summed over ~30 frames, Hungarian matching; works when objects touch);
   label masks (0 background, k object k); `objects.json` at the capture root.
 * **Measure (M5)**: occlusion-aware hulls: only background carves the union hull,
   then each voxel goes to the object seen in front (z-buffer per pixel); depth

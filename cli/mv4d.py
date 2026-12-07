@@ -52,7 +52,7 @@ def main(argv=None):
 
     s = sub.add_parser("synth", help="make a synthetic test scene with ground truth")
     s.add_argument("--out", required=True)
-    s.add_argument("--scene", choices=["multi", "rigid", "articulated", "soft"], default="multi")
+    s.add_argument("--scene", choices=["multi", "contact", "rigid", "articulated", "soft"], default="multi")
     s.add_argument("--frames", type=int, default=30)
     s.add_argument("--no-calib", action="store_true", help="do not write the true cameras (test calibration)")
 

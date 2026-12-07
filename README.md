@@ -84,8 +84,9 @@ BEHAVE licence: research only, no redistribution, faces blurred in published ima
    1-2 m away, **looking down 25-45°**; 60 fps, locked focus/exposure/white
    balance, stabilisation off. Without moving the phones record:
    `lens/` (board waved in front of each phone, 20-30 s), `board/` (3 s, board
-   flat where the objects will be), then the take: clap, **rest pose 2-3 s with
-   the objects apart** (no object hiding another), motion 5-10 s, clap.
+   flat where the objects will be), then the take: clap, **rest pose 2-3 s**
+   (best with every object visible to every camera; objects may touch), motion
+   5-10 s, clap. Every object should be in the area for the whole take.
 3. Put the videos in a capture folder:
 
 ```
@@ -139,10 +140,15 @@ sees (under a table top) stay filled, as with any hull.
 ## 5. Several moving objects: objects.json and templates
 
 The masks stage finds every instance of every prompt with SAM 3.1 in each
-camera, then gives each object ONE id in all cameras: the union visual hull at
-the rest frame is split into 3D blobs, and each camera's instances are matched
-to the blobs (Hungarian assignment on their overlap). Label masks store the id
-of each pixel (0 background, 1..254 objects). It writes `objects.json`:
+camera, then gives each object ONE id in all cameras. At ~30 frames spread over
+the take, the union visual hull of everything is carved and every camera
+"paints" its voxels with its own ids (front layer seen by each pixel, the rest
+filled from the nearest painted voxel). The voxels shared by a reference
+camera's id and another camera's id are counted and summed over the frames, and
+a Hungarian assignment pairs the ids. It works when objects touch for the whole
+take (a person holding a box) and when an object is hidden from a camera at some
+moments. Label masks store the id of each pixel (0 background, 1..254 objects).
+It writes `objects.json`:
 
 ```json
 {"objects": [{"id": 1, "prompt": "person", "template": "person", "easymocap": "path/to/output"},
@@ -223,7 +229,7 @@ a still stool inside the area, a pillar outside it)
 
 | Step | Result |
 |---|---|
-| Matching objects across cameras | 99.9 % of object pixels get the right id in every camera |
+| Matching objects across cameras | 99.9 % of object pixels get the right id in every camera; 99.98 % with the box pressed against the cylinder in every frame (`synth --scene contact`) |
 | Visual hull of the hidden object, at the most occluded frame | naive per-object hull keeps 29 % of the true surface, occlusion-aware hull **99 %** |
 | Depth alignment (per camera) | wrong scale/shift recovered exactly; fused points ~1 mm from the true surface |
 | Box (rigid fusion, 1 round), tracked | IoU 0.91 (min 0.87), **Chamfer 14.6 mm** (per-frame hull: 23.1 mm, worst frame 39 mm, IoU down to 0.38) |
