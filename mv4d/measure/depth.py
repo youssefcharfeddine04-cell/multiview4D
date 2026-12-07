@@ -82,9 +82,8 @@ def predict_depth_da3(images: list[np.ndarray], cams: list[Camera] | None = None
     """Depth Anything 3 (GPU). NOT tested in the CPU build environment.
 
     Multi-view mode with known poses gives depth maps that agree across cameras.
-    Check https://github.com/ByteDance-Seed/Depth-Anything-3 for the current API;
-    the flow below follows its README (load model, call inference on a list of images,
-    optionally passing extrinsics/intrinsics). Licences: SMALL/BASE/METRIC/MONO are
+    Follows depth_anything_3/api.py (DepthAnything3.inference: images, extrinsics (N, 4, 4),
+    intrinsics (N, 3, 3)); the depth comes back at the network's resolution and is resized. Licences: SMALL/BASE/METRIC/MONO are
     Apache 2.0; LARGE/GIANT are CC BY-NC 4.0.
     """
     try:
@@ -97,7 +96,12 @@ def predict_depth_da3(images: list[np.ndarray], cams: list[Camera] | None = None
     net = _DA3[model]
     kwargs = {}
     if cams is not None:
-        ext = np.stack([np.hstack([c.R, c.t[:, None]]) for c in cams]).astype(np.float32)
+        ext = np.tile(np.eye(4, dtype=np.float32), (len(cams), 1, 1))       # (N, 4, 4) world -> camera
+        ext[:, :3, :3] = np.stack([c.R for c in cams])
+        ext[:, :3, 3] = np.stack([c.t for c in cams])
         kwargs = dict(extrinsics=ext, intrinsics=np.stack([c.K for c in cams]).astype(np.float32))
     pred = net.inference(images, **kwargs)
-    return [np.asarray(d, np.float32) for d in pred.depth]
+    # the network works at a reduced resolution (process_res): back to each image's size
+    import cv2
+    return [cv2.resize(np.asarray(d, np.float32), (im.shape[1], im.shape[0]), interpolation=cv2.INTER_LINEAR)
+            for d, im in zip(pred.depth, images)]

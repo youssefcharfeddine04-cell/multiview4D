@@ -94,15 +94,27 @@ def stream_tar(url, label, want):
     print()
 
 
-def main():
-    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("--date", default="01", help="recording day 01..07 (01 has the smallest colour file, 5.5 GB)")
-    ap.add_argument("--seq", default="", help="part of the sequence name to pick (e.g. boxsmall); default: first found")
-    ap.add_argument("--out", default="data/behave")
-    ap.add_argument("--list", action="store_true", help="only list the sequences of that day (reads the small time file)")
-    ap.add_argument("--accept-licence", action="store_true", help="you have read and accept the BEHAVE licence")
-    a = ap.parse_args()
+def already_downloaded(out: Path, seq_filter: str = "") -> str | None:
+    """Name of a sequence whose 4 videos and timestamps are already in out/video, if any."""
+    vids = sorted((Path(out) / "video").glob("*.0.color.mp4"))
+    for v in vids:
+        seq = v.name.split(".")[0]
+        if seq_filter.lower() in seq.lower() and all(
+                (Path(out) / "video" / f"{seq}.{k}.{ext}").exists() for k in range(4) for ext in ("color.mp4", "time.json")) \
+                and (Path(out) / "calibs" / "intrinsics").exists():
+            return seq
+    return None
+
+
+def fetch(date: str = "01", seq: str = "", out="data/behave", accept_licence: bool = False,
+          list_only: bool = False) -> str | None:
+    """Download calibs + one sequence (see the module docstring). Returns the sequence name."""
+    a = argparse.Namespace(date=date, seq=seq, out=out, list=list_only, accept_licence=accept_licence)
     out = Path(a.out)
+    have = already_downloaded(out, a.seq)
+    if have and not a.list:
+        print(f"already downloaded: {have}")
+        return have
     (out / "video").mkdir(parents=True, exist_ok=True)
 
     # 1. timestamps of that day (small): list the sequences, keep the chosen one's 4 files
@@ -118,7 +130,7 @@ def main():
         times[Path(m.name).name] = f.read()
     if a.list:
         print("\n".join(seqs))
-        return
+        return None
     if not a.accept_licence:
         sys.exit("Read the BEHAVE licence (https://virtualhumans.mpi-inf.mpg.de/behave/license.html), "
                  "then run again with --accept-licence")
@@ -161,8 +173,22 @@ def main():
         for k in range(4):
             name = f"{seq}.{k}.time.json"
             (out / "video" / name).write_bytes(times[name])
-    print(f"\ndone: sequence {seq}\nnext:\n  python -m cli.mv4d import-behave --videos {out / 'video'} "
-          f"--calibs {out / 'calibs'} --seq {seq} --out captures/behave01")
+    print(f"\ndone: sequence {seq}")
+    return seq
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--date", default="01", help="recording day 01..07 (01 has the smallest colour file, 5.5 GB)")
+    ap.add_argument("--seq", default="", help="part of the sequence name to pick (e.g. boxsmall); default: first found")
+    ap.add_argument("--out", default="data/behave")
+    ap.add_argument("--list", action="store_true", help="only list the sequences of that day (reads the small time file)")
+    ap.add_argument("--accept-licence", action="store_true", help="you have read and accept the BEHAVE licence")
+    a = ap.parse_args()
+    seq = fetch(a.date, a.seq, a.out, a.accept_licence, a.list)
+    if seq:
+        print(f"next:\n  python -m cli.mv4d import-behave --videos {Path(a.out) / 'video'} "
+              f"--calibs {Path(a.out) / 'calibs'} --seq {seq} --out captures/behave01")
 
 
 if __name__ == "__main__":

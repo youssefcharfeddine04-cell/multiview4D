@@ -1,16 +1,47 @@
 # Running MultiView4D on a GPU machine
 
-Step-by-step guide to run the pipeline on one BEHAVE recording (4 cameras, a person handling
-an object). Every step writes into a capture folder. If a step fails, stop there and send the
-error (section 8).
+## The one command
 
-**Needs:** an NVIDIA GPU (12 GB of memory or more is safer), Linux or Windows with WSL2
-(SAM 3 and some GPU libraries are made for Linux), ~10 GB of free disk, a Hugging Face account.
+On Linux, or Windows with WSL2, with an NVIDIA GPU (12 GB of memory or more is safer),
+Python 3.12+, git and ffmpeg installed:
+
+```bash
+git clone https://github.com/adamB2501/multiview4D
+cd multiview4D
+bash run.sh --accept-licence
+```
+
+`--accept-licence` says you have read the BEHAVE licence:
+https://virtualhumans.mpi-inf.mpg.de/behave/license.html (research only, do not pass the
+data on, blur faces in anything shown publicly). Add `--seq boxsmall` to choose a sequence by
+part of its name.
+
+What it does:
+1. **First run only:** installs everything into `.venv` (PyTorch, the requirements, SAM 3,
+   Depth Anything 3), downloads SAM 3.1's weights from the mirror `AEmotionStudio/sam3.1`
+   (3.5 GB, no Hugging Face account needed; Meta's SAM License applies), runs the CPU tests.
+2. Downloads one BEHAVE sequence (`tools/get_behave_sample.py`).
+3. Imports it, finds the person and the object (SAM 3.1), sets every template to `rigid`,
+   and runs every stage to the end (`tools/run_behave.py`).
+
+**If it stops with an error:** send back `captures/<sequence>_results.zip` (log, reports,
+previews; no video frames). After a fix, run the same command again: finished steps are skipped.
+
+**When it finishes:** open `captures/<sequence>/export/viewer.html` in a browser; the numbers
+are in `captures/<sequence>/eval/metrics.md`.
+
+Other SAM weights: `MV4D_SAM_CHECKPOINT=/path/sam3.1_multiplex.pt bash run.sh ...` (a local
+file) or `MV4D_SAM_REPO=facebook/sam3.1` (Meta's repository: needs `huggingface-cli login`
+with approved access).
+
+---
+
+The sections below do the same by hand, step by step.
 
 ## 1. Get the code
 
 ```bash
-git clone -b multi-object https://github.com/adamB2501/multiview4D
+git clone https://github.com/adamB2501/multiview4D
 cd multiview4D
 ```
 
@@ -36,7 +67,7 @@ All tests must pass before going on.
 
 | Model | Used by | Install |
 |---|---|---|
-| SAM 3.1 | `masks` | `git clone https://github.com/facebookresearch/sam3` then `pip install -e .` in it; `huggingface-cli login`; the weights `facebook/sam3.1` need approved access on Hugging Face |
+| SAM 3.1 | `masks` | `git clone https://github.com/facebookresearch/sam3` then `pip install -e .` in it; weights: downloaded on first use from the mirror `AEmotionStudio/sam3.1` (or set `MV4D_SAM_CHECKPOINT` / `MV4D_SAM_REPO`) |
 | Depth Anything 3 | `measure`, `static` | see https://github.com/ByteDance-Seed/Depth-Anything-3 (`pip install` as its README says) |
 | CoTracker3 | `tracks2d` | nothing: downloaded by `torch.hub` on first use |
 

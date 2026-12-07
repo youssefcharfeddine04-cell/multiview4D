@@ -66,7 +66,7 @@ Open `captures/synth_multi/export/viewer.html` in a browser, and read
 BEHAVE (Bhatnagar et al., CVPR 2022) has people handling objects filmed by 4 calibrated,
 synchronised cameras around them. `import-behave` turns one recording into a capture folder
 (it replaces `sync` and `calib`: timestamp sync, undistortion, camera conversion, floor at
-y = 0 fitted with RANSAC on the empty-scene depth). Step-by-step guide: [RUN.md](RUN.md).
+y = 0 fitted with RANSAC on the empty-scene depth). One command does everything on a GPU machine (`bash run.sh --accept-licence`): see [RUN.md](RUN.md).
 
 ```bash
 python tools/get_behave_sample.py --accept-licence --seq boxsmall      # one sequence, not the whole dataset
@@ -277,8 +277,9 @@ ground-truth stand-ins (`tests/fakes.py`), passed through the same hooks
 ## 9. What was not tested here
 
 The GPU adapters were written against each project's documented API but could
-not be run in the CPU build environment: SAM 3.1 (`mv4d/external/sam.py`),
-Depth Anything 3 (`mv4d/measure/depth.py: predict_depth_da3`), CoTracker3
+not be run in the CPU build environment: SAM 3.1 (`mv4d/external/sam.py`; checked against the repository's SAM 3.1 builder and example: multiplex predictor, local or mirrored checkpoint, FlashAttention 3 off),
+Depth Anything 3 (`mv4d/measure/depth.py: predict_depth_da3`; checked against its code: 4x4 extrinsics,
+depth resized back to the image), CoTracker3
 (`mv4d/track/tracks2d.py: cotracker_video`), gsplat Gaussians
 (`mv4d/appearance/gaussians.py`), SMPL-X / EasyMocap (`mv4d/template/smplx_person.py`).
 Check them against the current READMEs on the GPU machine before the first run;
