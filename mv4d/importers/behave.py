@@ -80,9 +80,12 @@ def background_points(calibs: Path, date: str, kin: list[dict], step: int = 4, m
 
 
 def fit_floor(points: np.ndarray, up_prior: np.ndarray, iters: int = 2000, tol: float = 0.02,
-              max_tilt_deg: float = 30.0, seed: int = 0):
+              max_tilt_deg: float = 30.0, seed: int = 0, below: np.ndarray | None = None,
+              min_clearance: float = 0.3):
     """RANSAC plane among planes whose normal is within `max_tilt_deg` of `up_prior`
     (walls and table sides are excluded), then least squares on the inliers.
+    below: optional camera centres (N, 3); only planes at least `min_clearance` metres under
+    all of them are kept (otherwise the ceiling can win).
     Returns (unit normal n pointing up, offset d with n.X + d = 0, inlier fraction, inlier RMS in m)."""
     rng = np.random.default_rng(seed)
     P = points[rng.choice(len(points), min(len(points), 200_000), replace=False)]
@@ -96,6 +99,8 @@ def fit_floor(points: np.ndarray, up_prior: np.ndarray, iters: int = 2000, tol: 
             continue
         n /= np.linalg.norm(n)
         if abs(n @ up) < cos_max:
+            continue
+        if below is not None and ((below - a) @ (n if n @ up > 0 else -n)).min() < min_clearance:
             continue
         count = int((np.abs((P - a) @ n) < tol).sum())
         if count > best_count:
@@ -209,7 +214,8 @@ def import_behave(videos: Path, seq: str, calibs: Path, out: Path, fps: float = 
     # 3. floor at y = 0, y up
     up_prior = -np.mean([kk["R_kw"][:, 1] for kk in kin], 0)    # Kinect image y points down
     pts = background_points(calibs, date, kin)
-    n, d, frac, rms = fit_floor(pts, up_prior)
+    # the floor is below the cameras: on real BEHAVE data the largest horizontal plane is the ceiling
+    n, d, frac, rms = fit_floor(pts, up_prior, below=np.stack([kk["t_kw"] for kk in kin]))
     centres = np.stack([c.center for c in cams])
     Rw, o = floor_frame(n, d, centres)
     for c in cams:

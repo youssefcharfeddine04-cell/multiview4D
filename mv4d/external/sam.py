@@ -64,7 +64,30 @@ def _predictor():
         except ImportError as e:
             raise ImportError("SAM 3 is not installed: see github.com/facebookresearch/sam3") from e
         _PREDICTOR = build_sam3_multiplex_video_predictor(checkpoint_path=sam_checkpoint(), use_fa3=False)
+        _drop_unsupported_init_kwargs(_PREDICTOR.model)
+        # the detector runs 16 frames at once by default: peak 21.5 GB, more than a 16 GB GPU
+        # (the driver then spills into system RAM, ~10x slower). 4 frames: peak 8.8 GB.
+        if hasattr(_PREDICTOR.model, "batched_grounding_batch_size"):
+            _PREDICTOR.model.batched_grounding_batch_size = 4
     return _PREDICTOR
+
+
+def _drop_unsupported_init_kwargs(model) -> None:
+    """SAM 3's start_session passes offload_state_to_cpu (and maybe other options) to
+    model.init_state, but the SAM 3.1 multiplex model's init_state does not accept it
+    (TypeError in the current sam3 repository). Keep only the arguments it accepts."""
+    import functools
+    import inspect
+    init = model.init_state
+    params = inspect.signature(init).parameters
+    if any(p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values()):
+        return
+
+    @functools.wraps(init)
+    def init_state(*args, **kwargs):
+        return init(*args, **{k: v for k, v in kwargs.items() if k in params})
+
+    model.init_state = init_state
 
 
 def sam3_instances(frame_paths: list[Path], prompt: str) -> list[dict[int, np.ndarray]]:
@@ -77,9 +100,15 @@ def sam3_instances(frame_paths: list[Path], prompt: str) -> list[dict[int, np.nd
     out: dict[int, dict[int, np.ndarray]] = {}
     with tempfile.TemporaryDirectory() as td:
         folder = _jpeg_folder(frame_paths, Path(td))
-        sid = predictor.handle_request(dict(type="start_session", resource_path=str(folder)))["session_id"]
+        # frames stay in CPU memory: on a 16 GB GPU, keeping them on the GPU filled it up
+        sid = predictor.handle_request(dict(type="start_session", resource_path=str(folder),
+                                            offload_video_to_cpu=True))["session_id"]
         predictor.handle_request(dict(type="add_prompt", session_id=sid, frame_index=0, text=prompt))
-        for r in predictor.handle_stream_request(dict(type="propagate_in_video", session_id=sid)):
+        # forward only (the prompt is on frame 0); drop each frame's cached output once read,
+        # otherwise GPU memory grows with every frame and a 16 GB GPU slows to a crawl
+        for r in predictor.handle_stream_request(dict(type="propagate_in_video", session_id=sid,
+                                                      propagation_direction="forward",
+                                                      evict_cached_frame_outputs=True)):
             o = r["outputs"]
             masks = np.asarray(o["out_binary_masks"]).astype(bool)        # (n, H, W)
             ids = np.asarray(o["out_obj_ids"]).astype(int)                # (n,)

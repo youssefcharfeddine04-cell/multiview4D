@@ -65,6 +65,7 @@ def run_measure(capture: Capture, resolution: int = 128, frames: list[int] | Non
         frame_rep = {"depth_scale_shift": scales}
         for k, g in hulls.items():
             d = Capture.obj_dir(out, k)
+            d.mkdir(parents=True, exist_ok=True)        # an empty hull writes no mesh, the rest still goes here
             if g.occ.any():
                 v, f = grid_to_mesh(g)
                 save_mesh(d / f"hull_{i:05d}.ply", v, f)
