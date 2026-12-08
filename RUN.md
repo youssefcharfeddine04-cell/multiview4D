@@ -2,14 +2,19 @@
 
 ## The one command
 
-On Linux, or Windows with WSL2, with an NVIDIA GPU (12 GB of memory or more is safer),
-Python 3.12+, git and ffmpeg installed:
+On Ubuntu (or Windows with WSL2 + Ubuntu) with an NVIDIA GPU and its driver (12 GB of GPU
+memory or more is safer):
 
 ```bash
-git clone https://github.com/adamB2501/multiview4D
-cd multiview4D
-bash run.sh --accept-licence
+git clone https://github.com/adamB2501/multiview4D && cd multiview4D && bash run.sh --accept-licence
 ```
+
+Everything else is installed by the script: Python 3.12, git and ffmpeg if missing (with
+`apt`, it may ask for the computer's password once), then the Python packages and the models.
+
+On Windows, once beforehand: open PowerShell as administrator, run `wsl --install`, restart,
+open "Ubuntu" from the Start menu and run the command above in it (`sudo apt install git`
+first if `git` is missing). The Windows NVIDIA driver is used by WSL as it is.
 
 `--accept-licence` says you have read the BEHAVE licence:
 https://virtualhumans.mpi-inf.mpg.de/behave/license.html (research only, do not pass the

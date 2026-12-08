@@ -1,10 +1,11 @@
 #!/usr/bin/env bash
-# MultiView4D in one command (Linux, or Windows with WSL2; NVIDIA GPU):
+# MultiView4D in one command (Ubuntu / Debian, or Windows with WSL2 + Ubuntu; NVIDIA GPU):
 #
 #     bash run.sh --accept-licence                  (BEHAVE licence: https://virtualhumans.mpi-inf.mpg.de/behave/license.html)
 #     bash run.sh --accept-licence --seq boxsmall   (pick a sequence by part of its name)
 #
-# First time: installs everything into .venv (PyTorch, the requirements, SAM 3, Depth Anything 3,
+# First time: installs the system tools it needs (Python 3.12, git, ffmpeg) with apt, then
+# everything else into .venv (PyTorch, the requirements, SAM 3, Depth Anything 3,
 # Hunyuan3D-2 - in its own .venv-hy3d if its packages conflict)
 # and downloads SAM 3.1's weights from a mirror (no Hugging Face sign-in). Then downloads one BEHAVE
 # sequence and runs the whole pipeline (tools/run_behave.py). Run it again after a failure:
@@ -12,14 +13,39 @@
 set -euo pipefail
 cd "$(dirname "$0")"
 
-PY=""
-for c in python3.12 python3.13 python3; do
-  if command -v "$c" >/dev/null && "$c" -c 'import sys; sys.exit(0 if sys.version_info >= (3, 12) else 1)'; then PY="$c"; break; fi
-done
-[ -n "$PY" ] || { echo "Python 3.12 or newer is needed (e.g. sudo apt install python3.12 python3.12-venv)"; exit 1; }
-command -v nvidia-smi >/dev/null || { echo "nvidia-smi not found: an NVIDIA GPU with its driver is needed"; exit 1; }
-command -v ffmpeg >/dev/null || { echo "ffmpeg is needed: sudo apt install ffmpeg"; exit 1; }
-command -v git >/dev/null || { echo "git is needed: sudo apt install git"; exit 1; }
+# ---------------------------------------------------------------- system tools (installed if missing)
+find_python() {
+  for c in python3.12 python3.13 python3; do
+    if command -v "$c" >/dev/null && "$c" -c 'import sys, venv, ensurepip; sys.exit(0 if sys.version_info >= (3, 12) else 1)' 2>/dev/null; then
+      echo "$c"; return
+    fi
+  done
+}
+PY="$(find_python || true)"
+missing=()
+command -v git >/dev/null || missing+=(git)
+command -v ffmpeg >/dev/null || missing+=(ffmpeg)
+[ -n "$PY" ] || missing+=(python3.12 python3.12-venv python3.12-dev)
+if [ ${#missing[@]} -gt 0 ]; then
+  if ! command -v apt-get >/dev/null; then
+    echo "Please install: ${missing[*]} (this script installs them itself on Ubuntu / Debian / WSL)"; exit 1
+  fi
+  SUDO=""; [ "$(id -u)" -ne 0 ] && SUDO="sudo"
+  echo "== installing system packages: ${missing[*]} (may ask for your password) =="
+  $SUDO apt-get update
+  if [[ " ${missing[*]} " == *" python3.12 "* ]] && ! apt-cache show python3.12 >/dev/null 2>&1; then
+    $SUDO apt-get install -y software-properties-common
+    $SUDO add-apt-repository -y ppa:deadsnakes/ppa          # Python 3.12 on older Ubuntu
+    $SUDO apt-get update
+  fi
+  $SUDO apt-get install -y "${missing[@]}" build-essential
+  PY="$(find_python || true)"
+fi
+[ -n "$PY" ] || { echo "Python 3.12 could not be installed"; exit 1; }
+if ! command -v nvidia-smi >/dev/null; then
+  echo "No NVIDIA GPU driver found (nvidia-smi). Install the NVIDIA driver (on WSL: the normal Windows driver), then run this again."
+  exit 1
+fi
 
 # keep the environment, the downloaded code and the data out of git
 for d in .venv third_party data captures; do mkdir -p "$d"; [ -f "$d/.gitignore" ] || echo '*' > "$d/.gitignore"; done
