@@ -29,7 +29,8 @@ VIEWS = ("front", "left", "back", "right")
 _PIPE = {}
 
 
-def generate_in_process(views: dict[str, str], out: str, seed: int = 0, steps: int = 50) -> str:
+def generate_in_process(views: dict[str, str], out: str, seed: int = 0, steps: int = 50,
+                        max_faces: int = 10000) -> str:
     """views: {"front" | "left" | "back" | "right": path of an RGBA png (alpha = the object)}."""
     import torch
     from hy3dgen.shapegen import Hunyuan3DDiTFlowMatchingPipeline
@@ -39,6 +40,13 @@ def generate_in_process(views: dict[str, str], out: str, seed: int = 0, steps: i
     images = {k: Image.open(v).convert("RGBA") for k, v in views.items()}
     mesh = _PIPE["pipe"](image=images, num_inference_steps=steps, octree_resolution=380, num_chunks=20000,
                          generator=torch.manual_seed(seed), output_type="trimesh")[0]
+    # Hunyuan's raw mesh has ~440k faces: aligning it (72 orientations x 4 CPU renders) and
+    # tracking it take hours. ~10k faces is the scale of the hull templates.
+    if len(mesh.faces) > max_faces:
+        try:
+            mesh = mesh.simplify_quadric_decimation(face_count=max_faces)
+        except Exception as e:                                   # noqa: BLE001 (needs fast_simplification)
+            print(f"warning: mesh not simplified ({e}); pip install fast_simplification", flush=True)
     Path(out).parent.mkdir(parents=True, exist_ok=True)
     mesh.export(out)
     return out
