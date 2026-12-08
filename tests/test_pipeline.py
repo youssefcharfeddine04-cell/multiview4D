@@ -142,3 +142,38 @@ def test_end_to_end_two_objects(multi):
         assert r["route_c"]["chamfer_mm"] < r["route_a"]["chamfer_mm"]      # beats the per-frame hull
         assert r["route_c"]["chamfer_mm"] < 20
     assert (multi.eval_dir / "metrics.md").exists()
+
+
+def test_ai_template_generated_automatically(multi):
+    """The "ai" template without a mesh: crops -> named views -> generator -> alignment.
+    Stand-in for Hunyuan3D-2mv: the true shape, turned, resized and moved (runs after the
+    end-to-end test, which measured the hulls)."""
+    from scipy.spatial.transform import Rotation
+    from mv4d.eval.stage import match_ground_truth
+    from mv4d.io import save_mesh
+    from mv4d.template.ai_template import AITemplateAdapter
+    gt_of = match_ground_truth(multi, [1, 2], range(multi.num_frames()))
+    kind = {o["id"]: o["kind"] for o in gt_objects(multi)}
+    k = next(k for k, g in gt_of.items() if kind[g] == "articulated")
+    g = gt_of[k]
+    V = np.load(multi.path("gt", f"obj_{g:02d}", "verts.npy"))[0]
+    F = np.load(multi.path("gt", f"obj_{g:02d}", "faces.npy"))
+    seen = {}
+
+    def fake_generator(views, out):
+        seen.update(views)
+        R = Rotation.from_euler("y", 90, degrees=True).as_matrix()
+        save_mesh(out, ((V - V.mean(0)) @ R.T) * 2.5, F)
+        return out
+
+    tpl = AITemplateAdapter(generator=fake_generator).build(multi, k, 0)
+    assert "front" in seen and len(seen) >= 2 and all(p.exists() for p in seen.values())
+    assert tpl.motion == "graph" and float(tpl.data["alignment_iou"]) > 0.85
+
+
+def test_ai_template_falls_back_to_hull(multi, monkeypatch):
+    """If the generator is not available, the template stage still produces a template."""
+    import mv4d.external.hunyuan3d as h
+    monkeypatch.setattr(h, "generate_mesh", lambda views, out: (_ for _ in ()).throw(ImportError("no hy3dgen")))
+    tpl = P.build_template(multi, {"id": 1, "template": "ai"}, 0)
+    assert tpl.adapter == "hull" and tpl.motion == "graph" and "no hy3dgen" in str(tpl.data["fallback_reason"])

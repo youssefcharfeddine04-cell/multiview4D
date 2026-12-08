@@ -158,13 +158,16 @@ It writes `objects.json`:
 
 | `template` | Use for | How the template is made | Motion |
 |---|---|---|---|
-| `person` | people | SMPL-X fitted with EasyMocap; set `"easymocap"` to its output folder | SMPL-X pose |
-| `ai` | any object (default) | TRELLIS / Hunyuan3D-2 mesh, aligned automatically; set `"mesh"` to the generated file | deformation graph |
+| `person` | people | SMPL-X fitted with EasyMocap; set `"easymocap"` to its output folder (without it, `ai` is used) | SMPL-X pose |
+| `ai` | objects that bend, people without EasyMocap (default) | mesh generated automatically by Hunyuan3D-2mv from the 4 views (front / left / back / right), aligned to the masks; or `"mesh"`: a file of your own | deformation graph |
 | `rigid` | objects that do not bend | one hull carved from ALL frames (shape-from-silhouette across time) | rotation + translation |
+| `hull` | fallback | the object's smoothed visual hull at the rest frame | deformation graph |
 
-For `ai`: run `template` once without `"mesh"`; it writes crops of the object to
-`template/obj_kk/ai_inputs/`. Generate a mesh from them with TRELLIS or
-Hunyuan3D-2, set `"mesh"`, and run `template` again.
+For `ai`, the template stage cuts the object out of each camera at the rest frame, names the
+views by their angle around the object, runs Hunyuan3D-2mv and aligns the result (it retries
+with left and right swapped if the alignment is poor). If Hunyuan3D-2 is not installed or
+fails, the object's visual hull is used as template instead (`hull`, also selectable), and the
+template report says why.
 
 **Occlusions.** When one object hides another, the hidden object's pixels are
 not "background": nothing there says it is absent. So every step treats pixels
@@ -286,7 +289,7 @@ The GPU adapters were written against each project's documented API but could
 not be run in the CPU build environment: SAM 3.1 (`mv4d/external/sam.py`; checked against the repository's SAM 3.1 builder and example: multiplex predictor, local or mirrored checkpoint, FlashAttention 3 off),
 Depth Anything 3 (`mv4d/measure/depth.py: predict_depth_da3`; checked against its code: 4x4 extrinsics,
 depth resized back to the image), CoTracker3
-(`mv4d/track/tracks2d.py: cotracker_video`), gsplat Gaussians
+(`mv4d/track/tracks2d.py: cotracker_video`), Hunyuan3D-2mv (`mv4d/external/hunyuan3d.py`, written against its multi-view example), gsplat Gaussians
 (`mv4d/appearance/gaussians.py`), SMPL-X / EasyMocap (`mv4d/template/smplx_person.py`).
 Check them against the current READMEs on the GPU machine before the first run;
 each is isolated in one function so a fix stays local.
